@@ -2,9 +2,17 @@
 
 A native macOS menu bar app for watching the computers on your Tailscale network. Built with AppKit, SwiftUI, and SQLite. No external packages or remote agent required.
 
-## Build and run
+## Install
 
-Use macOS 26 or later with Xcode and Swift 6.2 or later. Fleet Monitor builds from source and signs the app locally. For monitoring other computers, install Tailscale and connect it to your network. Check the [connection requirements](#connections) before you open the app. It automatically tries to read metrics from online Mac, Linux, and Windows computers over SSH.
+[Download Fleet Monitor for Mac](https://fleetmonitor.io/downloads/Fleet-Monitor.dmg) for Apple silicon and Intel Macs running macOS 26 or later. The app is signed with Developer ID and notarized by Apple.
+
+Open the disk image, drag **Fleet Monitor** into **Applications**, then open the app from there. Look for the graph in the menu bar. You can turn on **Launch at Login** from that menu.
+
+To monitor other computers, connect to Tailscale and check the [connection requirements](#connections). Fleet Monitor automatically tries to read metrics from online Mac, Linux, and Windows computers over SSH.
+
+## Build from source
+
+Use macOS 26 or later with Xcode and Swift 6.2 or later. The build script signs the app locally.
 
 ```sh
 git clone https://github.com/ddinch/fleet-monitor.git
