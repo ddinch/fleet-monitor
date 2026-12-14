@@ -29,7 +29,7 @@ public struct Point: Equatable, Sendable {
     public var busiest: Metric { (gpu ?? -1) > cpu ? .gpu : .cpu }
 }
 
-public struct Reading: Sendable {
+public struct Reading: Equatable, Sendable {
     public let point: Point
     public let memoryUsed: Double
     public let memoryTotal: Double
@@ -40,9 +40,28 @@ public struct Reading: Sendable {
     public let battery: Int?
     public let onAC: Bool
     public let uptime: Double
-    public let load: Double
+    public let load: Double?
     public let cores: Int
     public let chip: String
+
+    public init(point: Point, memoryUsed: Double, memoryTotal: Double,
+                diskFree: Double?, diskTotal: Double?, download: Double?, upload: Double?,
+                battery: Int?, onAC: Bool, uptime: Double, load: Double?,
+                cores: Int, chip: String) {
+        self.point = point
+        self.memoryUsed = memoryUsed
+        self.memoryTotal = memoryTotal
+        self.diskFree = diskFree
+        self.diskTotal = diskTotal
+        self.download = download
+        self.upload = upload
+        self.battery = battery
+        self.onAC = onAC
+        self.uptime = uptime
+        self.load = load
+        self.cores = cores
+        self.chip = chip
+    }
 }
 
 public struct StreamDecoder: Sendable {
@@ -50,7 +69,8 @@ public struct StreamDecoder: Sendable {
     public init() {}
 
     public mutating func decode(_ line: String, at time: Date) -> Reading? {
-        let fields = line.split(separator: " ", maxSplits: 14)
+        let cleaned = line.hasSuffix("\r") ? String(line.dropLast()) : line
+        let fields = cleaned.split(separator: " ", maxSplits: 14)
         func number(_ index: Int) -> Double? {
             guard let value = Double(fields[index]), value.isFinite, value >= 0 else { return nil }
             return value
@@ -61,8 +81,17 @@ public struct StreamDecoder: Sendable {
         }
         guard fields.count == 15, fields[0] == "FM1", let cpu = number(1), cpu <= 100,
               let used = number(3), let total = number(4), total > 0, used <= total,
-              let uptime = number(11), let load = number(12), let cores = Int(fields[13]), cores > 0
+              let uptime = number(11), let cores = Int(fields[13]), cores > 0
         else { return nil }
+
+        let load: Double?
+        if fields[12] == "-" {
+            load = nil
+        } else if let parsedLoad = number(12) {
+            load = parsedLoad
+        } else {
+            return nil
+        }
 
         var down: Double?
         var up: Double?
@@ -100,30 +129,68 @@ public enum Trend {
         return points[lower...]
     }
 
+    public static func window(_ points: PointBuffer, since start: Date) -> Slice<PointBuffer> {
+        points.window(since: start)
+    }
+
     /// Keep the actual points for the first, last, minimum and maximum of each
     /// pixel column. This preserves narrow spikes, gaps and their timestamps.
     public struct Vertex: Equatable, Sendable {
         public let x: Double
         public let value: Double
+
+        public init(x: Double, value: Double) {
+            self.x = x
+            self.value = value
+        }
     }
 
-    public static func lines(_ points: ArraySlice<Point>, metric: Metric,
-                             start: Date, end: Date, width: Double) -> [[Vertex]] {
+    public static func lines<C: RandomAccessCollection>(
+        _ points: C, metric: Metric, start: Date, end: Date, width: Double
+    ) -> [[Vertex]] where C.Element == Point {
         let duration = end.timeIntervalSince(start)
         guard duration > 0, width > 0 else { return [] }
         var lines = [[Vertex]]()
         var line = [Vertex]()
         var previous: Date?
-        var bucket = [Vertex]()
+
+        // Track up to 4 extrema per pixel column in registers (zero per-bucket allocations).
+        var bucketCount = 0
+        var bucketColumn = 0
+        var firstV = Vertex(x: 0, value: 0)
+        var lastV = Vertex(x: 0, value: 0)
+        var minV = Vertex(x: 0, value: 0)
+        var maxV = Vertex(x: 0, value: 0)
+        var minOrder = 0
+        var maxOrder = 0
+
         func flush() {
-            defer { bucket.removeAll(keepingCapacity: true) }
-            guard bucket.count > 4 else { line += bucket; return }
-            let minIndex = bucket.indices.min { bucket[$0].value < bucket[$1].value }!
-            let maxIndex = bucket.indices.max { bucket[$0].value < bucket[$1].value }!
-            for index in Set([0, minIndex, maxIndex, bucket.count-1]).sorted() {
-                line.append(bucket[index])
+            guard bucketCount > 0 else { return }
+            defer { bucketCount = 0 }
+            line.append(firstV)
+            if bucketCount == 1 { return }
+            if bucketCount > 2 {
+                let hasInteriorMin = minOrder > 0 && minOrder < bucketCount - 1
+                let hasInteriorMax = maxOrder > 0 && maxOrder < bucketCount - 1
+                if hasInteriorMin && hasInteriorMax {
+                    if minOrder < maxOrder {
+                        line.append(minV)
+                        line.append(maxV)
+                    } else if maxOrder < minOrder {
+                        line.append(maxV)
+                        line.append(minV)
+                    } else {
+                        line.append(minV)
+                    }
+                } else if hasInteriorMin {
+                    line.append(minV)
+                } else if hasInteriorMax {
+                    line.append(maxV)
+                }
             }
+            line.append(lastV)
         }
+
         for point in points where point.time >= start && point.time <= end {
             let value = point[metric]
             if value == nil || previous.map({ point.time.timeIntervalSince($0) > gap }) == true {
@@ -133,8 +200,33 @@ public enum Trend {
             previous = point.time
             guard let value else { continue }
             let x = point.time.timeIntervalSince(start) / duration * width
-            if let last = bucket.last, floor(last.x) != floor(x) { flush() }
-            bucket.append(Vertex(x: x, value: value))
+            let col = Int(floor(x))
+            let vertex = Vertex(x: x, value: value)
+            if bucketCount > 0 && col != bucketColumn {
+                flush()
+            }
+            if bucketCount == 0 {
+                bucketColumn = col
+                firstV = vertex
+                lastV = vertex
+                minV = vertex
+                maxV = vertex
+                minOrder = 0
+                maxOrder = 0
+                bucketCount = 1
+            } else {
+                let order = bucketCount
+                lastV = vertex
+                if value < minV.value {
+                    minV = vertex
+                    minOrder = order
+                }
+                if value > maxV.value {
+                    maxV = vertex
+                    maxOrder = order
+                }
+                bucketCount += 1
+            }
         }
         flush()
         if !line.isEmpty { lines.append(line) }

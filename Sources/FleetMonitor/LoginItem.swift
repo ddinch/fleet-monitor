@@ -6,11 +6,23 @@ final class LoginItem {
     private let service = SMAppService.mainApp
     private(set) var status = SMAppService.mainApp.status
     private(set) var error: String?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
     var enabled: Bool { status == .enabled }
     var needsApproval: Bool { status == .requiresApproval }
 
-    func refresh() {
+    func refreshForMenu() {
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            let current = await Task.detached(priority: .utility) { SMAppService.mainApp.status }.value
+            guard let self, !Task.isCancelled else { return }
+            status = current
+            error = nil
+        }
+    }
+
+    private func refresh() {
+        refreshTask?.cancel()
         status = service.status
         error = nil
     }

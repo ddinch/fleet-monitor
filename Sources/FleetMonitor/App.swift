@@ -51,15 +51,14 @@ enum FleetMonitor {
                       "RAM \(Int(reading.point.ram))% Battery \(reading.battery.map(String.init) ?? "—")",
                       "↓ \(reading.download.map { String(format: "%.0f", $0) } ?? "—") B/s",
                       "↑ \(reading.upload.map { String(format: "%.0f", $0) } ?? "—") B/s",
-                      "History \(machine.points.count)")
+                      "History \(machine.pointCount)")
             } else {
                 print(device.name, machine.error ?? (device.online ? "Online" : "Offline"))
             }
         }
-        let failed = fleet.live.contains { $0.reading == nil } || fleet.historyProblem || fleet.discoveryProblem != nil
-        fleet.pause()
-        try? await Task.sleep(for: .milliseconds(250))
-        exit(failed ? 1 : 0)
+        let failed = fleet.live.contains { $0.reading == nil } || fleet.discoveryProblem != nil
+        fleet.pause(syncFlush: true)
+        exit(failed || fleet.historyProblem ? 1 : 0)
     }
 }
 
@@ -79,10 +78,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var resumeAfterWake = false
     @objc private func willSleep() {
         resumeAfterWake = !fleet.paused
-        fleet.pause()
+        fleet.pause(syncFlush: true)
     }
     @objc private func didWake() {
         if resumeAfterWake { fleet.resume() }
     }
-    func applicationWillTerminate(_ notification: Notification) { fleet.pause() }
+    func applicationWillTerminate(_ notification: Notification) {
+        fleet.pause(syncFlush: true)
+    }
 }

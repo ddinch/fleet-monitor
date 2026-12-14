@@ -8,20 +8,17 @@ struct FleetMenu: View {
     private let column: CGFloat = 61
     let fleet: Fleet
     let loginItem: LoginItem
-    let maxHeight: CGFloat
+    @Bindable var state: MenuShellState
     let resize: (CGFloat) -> Void
     let quit: () -> Void
-    @State private var expanded = false
-    @State private var range = TimeRange.fiveMinutes
-    @State private var focus: Metric?
     @State private var bodyHeight: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, inset).padding(.top, 3).padding(.bottom, 5)
             separator
-            if bodyHeight > maxHeight {
-                ScrollView { devices }.frame(height: maxHeight)
+            if bodyHeight > state.maxHeight {
+                ScrollView { devices }.frame(height: state.maxHeight)
             } else {
                 devices
             }
@@ -72,7 +69,14 @@ struct FleetMenu: View {
             Text("Fleet Monitor").bold()
             Spacer(minLength: 4)
             let online = fleet.machines.filter(\.device.online).count
-            Text(fleet.paused ? "Paused" : fleet.discoveryProblem != nil ? "This Mac only" : "\(online) of \(fleet.machines.count) online")
+            let summary: String = if fleet.paused {
+                "Paused"
+            } else if fleet.discoveryProblem != nil && fleet.machines.count == 1 {
+                "This Mac only"
+            } else {
+                "\(online) of \(fleet.machines.count) online"
+            }
+            Text(summary)
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(Color.caption)
                 .padding(.trailing, 2)
@@ -86,7 +90,7 @@ struct FleetMenu: View {
             .help(fleet.paused ? "Resume monitoring" : "Pause monitoring and close SSH connections")
             .accessibilityLabel(fleet.paused ? "Resume monitoring" : "Pause monitoring")
             Button {
-                fleet.refresh()
+                fleet.refresh(manual: true)
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 12, weight: .semibold))
@@ -111,19 +115,19 @@ struct FleetMenu: View {
                 Spacer()
                 ForEach(Metric.allCases) { metric in
                     Button {
-                        focus = focus == metric ? nil : metric
+                        state.focus = state.focus == metric ? nil : metric
                     } label: {
                         HStack(spacing: 4) {
                             Circle().fill(metric.color).frame(width: 7, height: 7)
                             Text(metric.rawValue)
-                                .foregroundStyle(focus == metric ? Color.primary : Color.caption)
+                                .foregroundStyle(state.focus == metric ? Color.primary : Color.caption)
                         }
-                        .opacity(focus == nil || focus == metric ? 1 : 0.78)
+                        .opacity(state.focus == nil || state.focus == metric ? 1 : 0.78)
                         .frame(width: column, height: 21)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(focus == metric ? "Show all trends" : "Show only \(metric.rawValue) in the chart")
+                    .help(state.focus == metric ? "Show all trends" : "Show only \(metric.rawValue) in the chart")
                 }
             }
             .font(.system(size: 11, weight: .semibold))
@@ -137,7 +141,7 @@ struct FleetMenu: View {
             if !fleet.others.isEmpty {
                 separator
                 disclosure.padding(.horizontal, 5).padding(.vertical, 3)
-                if expanded {
+                if state.expanded {
                     ForEach(fleet.others) { machine in
                         otherRow(machine).padding(.horizontal, 5)
                     }
@@ -158,7 +162,7 @@ struct FleetMenu: View {
     private func machineRow(_ machine: Machine) -> some View {
         let selected = machine.id == fleet.selectedID
         let reading = machine.reading
-        let series = ChartSeries(machine.points, now: fleet.now, range: .fiveMinutes)
+        let series = ChartSeries(machine: machine, now: reading?.point.time ?? fleet.now, range: .fiveMinutes)
         return Button {
             fleet.selectedID = machine.id
         } label: {
@@ -192,6 +196,7 @@ struct FleetMenu: View {
                             .foregroundStyle(highlight(value, metric: metric))
                         if value != nil {
                             Plot(series: series, mini: metric)
+                                .equatable()
                                 .frame(width: 49, height: 14)
                         }
                     }
@@ -222,13 +227,29 @@ struct FleetMenu: View {
 
     private func symbol(_ machine: Machine) -> String {
         let name = machine.device.name.lowercased()
-        if name.contains("studio") { return "macstudio" }
-        if name.contains("mini") { return "macmini" }
-        if name.contains("ipad") { return "ipad" }
-        if name.contains("iphone") || machine.device.os == "iOS" { return "iphone" }
-        if machine.reading?.battery != nil || name.contains("book") || name.contains("mbp") { return "macbook" }
-        if machine.device.os == "linux" { return "server.rack" }
-        return "desktopcomputer"
+        switch machine.device.platform {
+        case .ios:
+            if name.contains("ipad") { return "ipad" }
+            if name.contains("tv") { return "appletv" }
+            return "iphone"
+        case .android:
+            if name.contains("tab") || name.contains("pad") { return "ipad" }
+            return "iphone"
+        case .linux:
+            return "server.rack"
+        case .windows:
+            if machine.reading?.battery != nil || name.contains("laptop") || name.contains("surface") {
+                return "laptopcomputer"
+            }
+            return "pc"
+        case .macOS:
+            if name.contains("studio") { return "macstudio" }
+            if name.contains("mini") { return "macmini" }
+            if machine.reading?.battery != nil || name.contains("book") || name.contains("mbp") { return "macbook" }
+            return "desktopcomputer"
+        case .other:
+            return "desktopcomputer"
+        }
     }
 
     private func batterySymbol(_ battery: Int, onAC: Bool) -> String {
@@ -242,14 +263,29 @@ struct FleetMenu: View {
         return machine.error ?? "Connecting…"
     }
 
+    private func sshRequirement(for platform: Device.Platform) -> String {
+        switch platform {
+        case .macOS:
+            "Remote Login and trusted, passwordless SSH"
+        case .windows:
+            "OpenSSH Server and trusted, passwordless SSH"
+        default:
+            "SSH access and trusted, passwordless login"
+        }
+    }
+
     private func tooltip(_ machine: Machine) -> String {
         let device = machine.device
         var lines = [device.name, device.dns, device.address].compactMap { $0 }
         if let reading = machine.reading {
-            lines.append("\(reading.cores) cores · Load \(String(format: "%.2f", reading.load))")
+            if let load = reading.load {
+                lines.append("\(reading.cores) cores · Load \(String(format: "%.2f", load))")
+            } else {
+                lines.append("\(reading.cores) cores")
+            }
             lines.append("Mini charts show the last 5 minutes")
         } else if device.canSample, machine.error != nil, !device.local {
-            lines.append("Requires Remote Login and trusted, passwordless SSH.")
+            lines.append("Requires \(sshRequirement(for: device.platform)).")
         } else if !device.supportsMetrics {
             lines.append("Tailscale connection status only")
         }
@@ -262,13 +298,13 @@ struct FleetMenu: View {
             HStack(spacing: 6) {
                 Text(machine.device.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
-                Picker("History", selection: $range) {
+                Picker("History", selection: $state.range) {
                     ForEach(TimeRange.allCases) { item in Text(item.label).tag(item) }
                 }
                 .labelsHidden().pickerStyle(.segmented).controlSize(.small).fixedSize()
             }
-            let series = ChartSeries(machine.points, now: fleet.now, range: range)
-            HistoryChart(series: series, focus: focus, paused: fleet.paused)
+            let series = ChartSeries(machine: machine, now: fleet.now, range: state.range)
+            HistoryChart(series: series, focus: state.focus, paused: fleet.paused)
                 .id(machine.id)
             if let reading = machine.reading {
                 resources(reading)
@@ -282,9 +318,10 @@ struct FleetMenu: View {
     private func explanation(_ machine: Machine) -> String {
         if fleet.paused { return "Monitoring paused. Resume to collect new samples." }
         if !machine.device.online { return "Offline · \(lastSeen(machine.device))" }
+        if !machine.device.supportsMetrics { return "Online · Tailscale status only." }
         guard let error = machine.error else { return "Waiting for the first reading…" }
         if machine.device.local { return error }
-        return "\(error). Check Remote Login and passwordless SSH for \(machine.device.dns ?? machine.device.address ?? machine.device.name)."
+        return "\(error). Check \(sshRequirement(for: machine.device.platform)) for \(machine.device.dns ?? machine.device.address ?? machine.device.name)."
     }
 
     private func resources(_ reading: Reading) -> some View {
@@ -336,7 +373,7 @@ struct FleetMenu: View {
 
     private var disclosure: some View {
         Button {
-            expanded.toggle()
+            state.expanded.toggle()
         } label: {
             HStack {
                 Text("Other Devices")
@@ -346,7 +383,7 @@ struct FleetMenu: View {
                     .font(.system(size: 12)).foregroundStyle(Color.caption)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .rotationEffect(.degrees(state.expanded ? 90 : 0))
             }
             .frame(height: 26)
         }
@@ -355,7 +392,7 @@ struct FleetMenu: View {
 
     private func otherRow(_ machine: Machine) -> some View {
         let device = machine.device
-        let hasHistory = !machine.points.isEmpty
+        let hasHistory = machine.hasHistory
         return Button {
             if hasHistory { fleet.selectedID = machine.id }
         } label: {

@@ -4,7 +4,7 @@ A native macOS menu bar app for watching the computers on your Tailscale network
 
 ## Build and run
 
-Use macOS 26 or later with Xcode and Swift 6.2 or later. Fleet Monitor builds from source and signs the app locally. For monitoring other computers, install Tailscale and connect it to your network. Check the [connection requirements](#connections) before you open the app. It automatically tries to read metrics from online Macs and Linux computers over SSH.
+Use macOS 26 or later with Xcode and Swift 6.2 or later. Fleet Monitor builds from source and signs the app locally. For monitoring other computers, install Tailscale and connect it to your network. Check the [connection requirements](#connections) before you open the app. It automatically tries to read metrics from online Mac, Linux, and Windows computers over SSH.
 
 ```sh
 git clone https://github.com/ddinch/fleet-monitor.git
@@ -29,20 +29,29 @@ The menu bar shows the highest current CPU or GPU utilization across reporting d
 
 ## Connections
 
-The local Mac reports even when Tailscale is disconnected. Fleet Monitor reads `tailscale status --json` at launch, on refresh, and every 30 seconds. It excludes virtual Funnel ingress nodes.
+Fleet Monitor runs on macOS. It reads local system counters directly and continues monitoring this Mac when Tailscale is disconnected. If the native sampler cannot start, it uses built-in Mac command-line tools.
 
-For each online macOS or Linux peer, Fleet Monitor runs a read-only sampling script over a single SSH connection. It uses your existing OpenSSH configuration for the full Tailscale DNS name, connects to the peer's Tailscale IP, and requires a previously trusted host key and noninteractive access. It does not save passwords, accept new host keys, install services, or forward your SSH agent. No Tailscale API key is needed.
+For remote monitoring, Fleet Monitor automatically opens a single read-only SSH session to each supported online computer. It connects to the Tailscale IP using your OpenSSH configuration for the full MagicDNS name. The host key must already be trusted and sign-in must work without a password prompt. No separate agent or Tailscale API key is required.
 
-If a computer shows an SSH error, check that its SSH server is enabled (Remote Login on macOS) and that your account can already sign in from Terminal using the full MagicDNS name without a password prompt. Hover over its row for the hostname. Devices without supported monitoring access, including iPhones and iPads, show connection status only.
+| Remote device | Requirements and available readings |
+| --- | --- |
+| macOS | Remote Login and the built-in system tools. GPU readings come from IOAccelerator. |
+| Linux | SSH, a POSIX shell, and `/proc`. GPU readings use `nvidia-smi` or DRM driver counters. |
+| Windows | OpenSSH Server and Windows PowerShell (`powershell.exe`). CPU and memory use CIM. GPU readings use `nvidia-smi` or Windows GPU engine counters. |
+| iPhone, iPad, Android, or other platforms | Connection status and last-seen time when available. No SSH connection is attempted. |
+
+Hover over a row for its hostname. If SSH fails, check that you can already sign in from Terminal using the full MagicDNS name. Fleet Monitor increases the delay between retries. Press **⌘R** to retry immediately.
+
+Device discovery runs at launch, on manual refresh, every 30 seconds with the menu open, and every two minutes in the background. Opening the menu refreshes the list if it is over five seconds old. A temporary discovery failure leaves healthy streams running. Disconnecting Tailscale or removing a device closes the affected connections once the change is detected.
 
 ## What the numbers mean
 
-- CPU is the non-idle percentage across all cores over each five-second interval. The sampler discards the initial average since boot.
-- GPU is the device utilization reported by the graphics driver at sample time. A dash means the driver did not expose a reading. A zero is a measured value. On Linux the sampler checks NVIDIA and DRM reporting.
-- On macOS, memory usage estimates anonymous, wired, and compressed memory minus purgeable pages. Linux uses total minus available memory. Memory and disk values use binary gigabytes.
-- Network rates come from changes in interface byte counters. On Macs these cover Ethernet and Wi-Fi, excluding VPN tunnels to avoid double counting. Disk and battery information on Macs refreshes every 30 seconds.
+- CPU is the non-idle percentage across all cores over each five-second interval. Each sampler discards the initial boot average.
+- GPU is the peak device or engine utilization reported by the graphics driver at sample time. A dash means the driver did not expose a reading. A zero is a measured value. macOS reads `IOAccelerator` utilization, Linux checks NVIDIA (`nvidia-smi`) and DRM counters, and Windows checks NVIDIA or built-in WDDM GPU engine counters.
+- On macOS, memory usage estimates anonymous, wired, and compressed memory minus purgeable pages. Linux uses total minus available memory, and Windows uses total minus free physical memory. Memory and disk values use binary gigabytes.
+- Network rates come from changes in interface byte counters. On Macs these cover Ethernet and Wi-Fi (`en*`), and on Windows they exclude loopback and VPN/tunnel interfaces to avoid double counting. Slow-changing metadata such as disk and battery refreshes every 30 seconds.
 
-Fleet Monitor records time, device ID, and the three percentages in `~/Library/Application Support/Fleet Monitor/history.sqlite`. It displays the most recent 24 hours and prunes older samples every five minutes while running. Gaps reflect missing observations. Quitting, pausing, and sleeping stop collection. There is no backfill.
+Fleet Monitor keeps 24 hours of timestamps, device IDs, and resource percentages in `~/Library/Application Support/Fleet Monitor/history.sqlite`. It saves readings in batches about every 45 seconds and when you pause, sleep, quit, or finish a probe. A forced shutdown can lose the latest unsaved batch. Gaps in a chart indicate missing readings.
 
 ## Troubleshooting
 
