@@ -5,6 +5,9 @@ import SwiftUI
 @main @MainActor
 enum FleetMonitor {
     static func main() {
+        if let flag = CommandLine.arguments.dropFirst().first, ["--task-label", "--clear-label"].contains(flag) {
+            exit(TaskLabels().command(Array(CommandLine.arguments.dropFirst())) ? 0 : 1)
+        }
         if CommandLine.arguments.dropFirst().first == "--launch-at-login" {
             guard Bundle.main.bundleURL.pathExtension == "app" else {
                 print("Run this command from the installed Fleet Monitor app.")
@@ -69,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         bar = MenuBar(fleet: fleet)
+        Task.detached(priority: .background) { TaskLabels().prune() }
         fleet.start()
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)

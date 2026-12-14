@@ -7,11 +7,55 @@ struct FleetMenu: View {
     private let inset: CGFloat = 14
     private let column: CGFloat = 61
     let fleet: Fleet
-    let loginItem: LoginItem
+    let settings: () -> Void
     @Bindable var state: MenuShellState
     let resize: (CGFloat) -> Void
     let quit: () -> Void
     @State private var bodyHeight: CGFloat = 0
+    private var showActivity: Bool { state.showActivity }
+    @State private var activity: ActivityResult?
+    @State private var refreshID = 0
+    private var choice: ExplanationChoice? { state.explanations.active }
+
+    // Changes to display names or Tailscale last-seen times don't change
+    // the sampling endpoint and shouldn't cancel an in-flight SSH check.
+    private struct Inspection: Equatable {
+        let device: Device
+        let choice: ExplanationChoice?
+        let refreshID: Int
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.device.id == rhs.device.id && lhs.device.address == rhs.device.address &&
+                lhs.device.dns == rhs.device.dns && lhs.choice == rhs.choice && lhs.refreshID == rhs.refreshID
+        }
+    }
+
+    private struct ActivityResult {
+        enum Content {
+            case asking
+            case local(ActivitySummary)
+            case answer(ActivitySummary, String)
+            case failed(String)
+        }
+        let inspection: Inspection
+        var content: Content
+        var time = Date.now
+        var reused = false
+    }
+
+    private var activityDevice: Device? {
+        guard state.isOpen, !fleet.paused, fleet.selected.reading != nil,
+              fleet.selected.device.platform == .macOS else { return nil }
+        return fleet.selected.device
+    }
+
+    private var inspection: Inspection? {
+        guard showActivity, let device = activityDevice else { return nil }
+        return Inspection(device: device, choice: choice, refreshID: refreshID)
+    }
+
+    private var currentActivity: ActivityResult? {
+        activity?.inspection == inspection ? activity : nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -23,33 +67,9 @@ struct FleetMenu: View {
                 devices
             }
             separator
-            Toggle(isOn: Binding(get: { loginItem.enabled }, set: loginItem.setEnabled)) {
-                Text("Launch at Login").frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(loginItem.needsApproval)
-            .padding(.horizontal, inset)
-            .frame(height: 32)
-            if loginItem.needsApproval || loginItem.error != nil {
-                Button(action: loginItem.openSettings) {
-                    HStack {
-                        Text(loginItem.needsApproval ? "Allow Fleet Monitor in Login Items…" : "Couldn’t update login item. Open Settings…")
-                        Spacer()
-                        Image(systemName: "arrow.up.forward")
-                    }
-                    .foregroundStyle(Color.secondary)
-                    .font(.system(size: 12))
-                    .frame(height: 24)
-                }
-                .buttonStyle(MenuStyle())
-                .padding(.horizontal, 5)
-                .help(loginItem.error ?? "Open Login Items in System Settings")
-            }
-            separator
             Button(action: quit) {
                 HStack {
-                    Text("Quit Fleet Monitor")
+                    Text("Quit")
                     Spacer()
                     Text("⌘Q").foregroundStyle(.tertiary)
                 }
@@ -62,24 +82,57 @@ struct FleetMenu: View {
         .frame(width: Self.width)
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resize($0) }
+        .task(id: inspection) { [inspection] in
+            activity = nil
+            guard let inspection else { return }
+            while !Task.isCancelled, self.inspection == inspection, let reading = fleet.selected.reading {
+                let summary = try? await ActivitySummary.inspect(inspection.device, reading: reading, quick: inspection.choice != nil)
+                guard !Task.isCancelled, self.inspection == inspection else { return }
+                if let choice = inspection.choice {
+                    guard let summary else {
+                        activity = ActivityResult(inspection: inspection, content: .failed("Couldn’t take a sample. No request was sent."))
+                        return
+                    }
+                    if let recent = state.recent, recent.matches(summary, on: inspection.device, using: choice) {
+                        activity = ActivityResult(inspection: inspection, content: .answer(recent.summary, recent.answer),
+                                                  time: recent.time, reused: true)
+                        return
+                    }
+                    state.recent = nil
+                    let sample = ActivityResult(inspection: inspection, content: .asking)
+                    activity = sample
+                    do {
+                        let answer = try await summary.explain(using: choice)
+                        guard !Task.isCancelled, self.inspection == inspection else { return }
+                        state.recent = RecentExplanation(device: inspection.device, source: choice,
+                                                         time: sample.time, summary: summary, answer: answer)
+                        activity?.content = .answer(summary, answer)
+                    } catch {
+                        guard !Task.isCancelled, self.inspection == inspection else { return }
+                        activity?.content = .failed((error as? ExplanationError ?? .unavailable).message(for: choice.agent))
+                    }
+                    return
+                }
+                activity = ActivityResult(inspection: inspection, content: summary.map(ActivityResult.Content.local)
+                    ?? .failed("Couldn’t read current activity. Retrying shortly…"))
+                try? await Task.sleep(for: .seconds(10), tolerance: .seconds(1))
+            }
+        }
     }
 
     private var header: some View {
         HStack(spacing: 5) {
             Text("Fleet Monitor").bold()
             Spacer(minLength: 4)
-            let online = fleet.machines.filter(\.device.online).count
-            let summary: String = if fleet.paused {
-                "Paused"
-            } else if fleet.discoveryProblem != nil && fleet.machines.count == 1 {
-                "This Mac only"
-            } else {
-                "\(online) of \(fleet.machines.count) online"
+            if fleet.paused {
+                Text("Paused").font(.caption).foregroundStyle(Color.caption)
             }
-            Text(summary)
-                .font(.system(size: 12).monospacedDigit())
-                .foregroundStyle(Color.caption)
-                .padding(.trailing, 2)
+            Button(action: settings) {
+                Image(systemName: "gearshape").font(.system(size: 13, weight: .medium))
+            }
+            .buttonStyle(GlyphStyle())
+            .help("Settings (⌘,)")
+            .accessibilityLabel("Settings")
             Button {
                 if fleet.paused { fleet.resume() } else { fleet.pause() }
             } label: {
@@ -138,15 +191,8 @@ struct FleetMenu: View {
             }
             separator.padding(.vertical, 8)
             detail(fleet.selected).padding(.horizontal, inset).padding(.bottom, 10)
-            if !fleet.others.isEmpty {
-                separator
-                disclosure.padding(.horizontal, 5).padding(.vertical, 3)
-                if state.expanded {
-                    ForEach(fleet.others) { machine in
-                        otherRow(machine).padding(.horizontal, 5)
-                    }
-                    Color.clear.frame(height: 5)
-                }
+            if activityDevice != nil {
+                activitySection.padding(.horizontal, inset).padding(.bottom, 11)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -371,44 +417,87 @@ struct FleetMenu: View {
         return "\(minutes/60)h \(minutes%60)m"
     }
 
-    private var disclosure: some View {
-        Button {
-            state.expanded.toggle()
-        } label: {
-            HStack {
-                Text("Other Devices")
-                Spacer()
-                let online = fleet.others.filter(\.device.online).count
-                Text(online == 0 ? "\(fleet.others.count) offline" : "\(online) online")
-                    .font(.system(size: 12)).foregroundStyle(Color.caption)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(state.expanded ? 90 : 0))
+    private var activitySection: some View {
+        let current = currentActivity
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if !showActivity { refreshID &+= 1 }
+                state.showActivity.toggle()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "waveform.path.ecg")
+                        .foregroundStyle(Color.accentColor)
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("What’s happening?").fontWeight(.medium)
+                    Spacer()
+                    if let choice, !showActivity {
+                        Text(choice.title).font(.caption).foregroundStyle(Color.caption)
+                            .lineLimit(1).minimumScaleFactor(0.9)
+                            .help(choice.source)
+                    } else if showActivity, let current {
+                        if current.reused { Text("Recent").font(.caption).foregroundStyle(Color.caption) }
+                        Text(current.time, format: .dateTime.hour().minute().second())
+                            .font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.caption)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(showActivity ? 90 : 0))
+                }
+                .padding(.horizontal, 3)
+                .frame(height: 35)
             }
-            .frame(height: 26)
+            .buttonStyle(MenuStyle())
+            .accessibilityValue(showActivity ? "Expanded" : (choice.map { "Collapsed, \($0.source)" } ?? "Collapsed"))
+            if showActivity {
+                VStack(alignment: .leading, spacing: 9) {
+                    switch current?.content {
+                    case .local(let summary):
+                        ActivityView(summary: summary, answer: nil)
+                    case .answer(let summary, let text):
+                        ActivityView(summary: summary, answer: text)
+                    case .failed(let message):
+                        Text(message).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                    case .asking, nil:
+                        HStack(spacing: 7) {
+                            ProgressView().controlSize(.small)
+                            Text(current == nil ? "Checking current activity…" : "Waiting for an explanation…")
+                        }
+                    }
+                    if let choice {
+                        HStack(spacing: 6) {
+                            Label(choice.source, systemImage: "sparkles")
+                                .lineLimit(1).minimumScaleFactor(0.9)
+                                .help(choice.modelArgument)
+                            Spacer(minLength: 2)
+                            switch current?.content {
+                            case .answer: refreshButton("Refresh", choice)
+                            case .failed: refreshButton("Retry", choice)
+                            default: EmptyView()
+                            }
+                        }
+                        .font(.caption).foregroundStyle(Color.caption)
+                    }
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(Color.secondary)
+                .padding(.horizontal, 12).padding(.bottom, 12)
+            }
         }
-        .buttonStyle(MenuStyle())
+        .background(Color.accentColor.opacity(0.075), in: shape)
+        .overlay(shape.strokeBorder(Color.accentColor.opacity(0.16)).allowsHitTesting(false))
     }
 
-    private func otherRow(_ machine: Machine) -> some View {
-        let device = machine.device
-        let hasHistory = machine.hasHistory
-        return Button {
-            if hasHistory { fleet.selectedID = machine.id }
+
+    private func refreshButton(_ title: String, _ choice: ExplanationChoice) -> some View {
+        Button {
+            state.recent = nil
+            refreshID &+= 1
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: symbol(machine)).frame(width: 18)
-                Text(device.name).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                Text(device.online ? "Online · Status only" : lastSeen(device))
-                    .font(.system(size: 11)).foregroundStyle(Color.caption)
-                if hasHistory { Image(systemName: "chart.xyaxis.line").foregroundStyle(.secondary) }
-            }
-            .frame(height: 28)
+            Label(title, systemImage: "arrow.clockwise")
         }
-        .buttonStyle(MenuStyle(selected: machine.id == fleet.selectedID))
-        .disabled(!hasHistory)
-        .help(tooltip(machine))
+        .buttonStyle(.link)
+        .help("Take a new sample and ask \(choice.source)")
     }
 
     private func lastSeen(_ device: Device) -> String {

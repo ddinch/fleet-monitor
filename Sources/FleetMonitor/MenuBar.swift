@@ -5,25 +5,27 @@ import SwiftUI
 
 @Observable @MainActor
 final class MenuShellState {
+    let explanations = ExplanationPreferences()
     var isOpen = false
+    var showActivity = false
     var maxHeight: CGFloat = 620
-    var expanded = false
     var range = TimeRange.fiveMinutes
     var focus: Metric?
+    @ObservationIgnored var recent: RecentExplanation?
 }
 
 private struct MenuHostView: View {
     let fleet: Fleet
-    let loginItem: LoginItem
+    let settings: () -> Void
     let state: MenuShellState
     let resize: (CGFloat) -> Void
     let quit: () -> Void
 
     var body: some View {
-        // When the menu is closed, read no properties on `fleet` or `loginItem`
+        // When the menu is closed, read no properties on `fleet`
         // so SwiftUI performs zero background observation work.
         if state.isOpen {
-            FleetMenu(fleet: fleet, loginItem: loginItem, state: state, resize: resize, quit: quit)
+            FleetMenu(fleet: fleet, settings: settings, state: state, resize: resize, quit: quit)
         } else {
             Color.clear.frame(width: FleetMenu.width, height: 1)
         }
@@ -39,7 +41,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     private let fleet: Fleet
-    private let loginItem = LoginItem()
+    private var settingsWindow: NSWindow?
     private let shellState = MenuShellState()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
@@ -63,7 +65,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(content)
         host = NSHostingView(rootView: MenuHostView(
             fleet: fleet,
-            loginItem: loginItem,
+            settings: { [weak self] in self?.showSettings() },
             state: shellState,
             resize: { [weak self] height in self?.size(to: height) },
             quit: { [weak self] in
@@ -83,6 +85,22 @@ final class MenuBar: NSObject, NSMenuDelegate {
         updateStatus()
     }
 
+    private func showSettings() {
+        menu.cancelTracking()
+        if settingsWindow == nil {
+            let settings = SettingsView(preferences: shellState.explanations)
+            let window = NSWindow(contentViewController: NSHostingController(rootView: settings))
+            window.identifier = SettingsView.windowID
+            window.title = "Fleet Monitor Settings"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
     private func size(to height: CGFloat) {
         let size = NSSize(width: FleetMenu.width, height: ceil(height))
         guard size.height > 1, size.height.isFinite, host.frame.size != size else { return }
@@ -90,7 +108,6 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        loginItem.refreshForMenu()
         let screen = item.button?.window?.screen ?? NSScreen.main
         let available = (screen?.visibleFrame.height ?? 900) - 146
         shellState.maxHeight = max(180, available)
@@ -107,6 +124,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             guard let self, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
             else { return event }
             switch event.charactersIgnoringModifiers?.lowercased() {
+            case ",": self.showSettings()
             case "r": self.fleet.refresh(manual: true)
             case "q": self.menu.cancelTracking(); NSApp.terminate(nil)
             default: return event
@@ -119,6 +137,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
         shellState.isOpen = false
+        // AppKit can retain the SwiftUI menu between openings. A glance at
+        // the meters must never start a new paid explanation.
+        shellState.showActivity = false
         fleet.setMenuOpen(false)
     }
 

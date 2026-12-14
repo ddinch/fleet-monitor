@@ -24,11 +24,6 @@ final class Machine: Identifiable {
         return buffer.count
     }
 
-    var hasHistory: Bool {
-        _ = historyVersion
-        return !buffer.isEmpty
-    }
-
     func withBuffer<R>(_ body: (PointBuffer) -> R) -> R {
         body(buffer)
     }
@@ -89,7 +84,6 @@ final class Fleet {
     @ObservationIgnored private var menuOpen = false
 
     var live: [Machine] { machines.filter { $0.device.canSample } }
-    var others: [Machine] { machines.filter { !$0.device.canSample } }
     var selected: Machine { machines.first { $0.id == selectedID } ?? machines[0] }
     var busiest: Machine? {
         live.compactMap { machine in
@@ -272,7 +266,7 @@ final class Fleet {
         if orderChanged {
             machines = next
         }
-        if !used.contains(selectedID) {
+        if !next.contains(where: { $0.id == selectedID && $0.device.canSample }) {
             selectedID = Device.localID
         }
     }

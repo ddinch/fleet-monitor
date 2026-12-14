@@ -11,7 +11,7 @@ final class LoginItem {
     var enabled: Bool { status == .enabled }
     var needsApproval: Bool { status == .requiresApproval }
 
-    func refreshForMenu() {
+    func refreshStatus() {
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
             let current = await Task.detached(priority: .utility) { SMAppService.mainApp.status }.value

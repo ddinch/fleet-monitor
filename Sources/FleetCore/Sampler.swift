@@ -20,22 +20,10 @@ public enum Sampler {
     public static func command(for device: Device) -> Command? {
         guard device.canSample else { return nil }
         if device.local { return Command(path: "/bin/sh", arguments: ["-c", mac]) }
-        guard let ip = device.address else { return nil }
-        let host = device.dns ?? ip
-        let baseSSH: [String] = [
-            "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
-            "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no",
-            "-oPermitLocalCommand=no", "-oControlPath=none", "-oConnectTimeout=6",
-            "-oServerAliveInterval=8", "-oServerAliveCountMax=2", "-oLogLevel=ERROR",
-            "-oHostName=\(ip)", "-oHostKeyAlias=\(host)", "--", host,
-        ]
+        guard let baseSSH = sshOptions(for: device) else { return nil }
         switch device.platform {
-        case .macOS:
-            let quoted = mac.replacingOccurrences(of: "'", with: "'\\''")
-            return Command(path: "/usr/bin/ssh", arguments: ["-nT"] + baseSSH + ["exec /bin/sh -c '\(quoted)'"])
-        case .linux:
-            let quoted = linux.replacingOccurrences(of: "'", with: "'\\''")
-            return Command(path: "/usr/bin/ssh", arguments: ["-nT"] + baseSSH + ["exec /bin/sh -c '\(quoted)'"])
+        case .macOS: return shell(mac, ssh: baseSSH)
+        case .linux: return shell(linux, ssh: baseSSH)
         case .windows:
             // Standard built-in PowerShell read-only counters over stdin; no bypass flags, no installs,
             // works regardless of whether Windows OpenSSH defaults to cmd.exe or powershell.exe.
@@ -47,6 +35,23 @@ public enum Sampler {
         case .ios, .android, .other:
             return nil
         }
+    }
+
+    static func sshOptions(for device: Device) -> [String]? {
+        guard device.canSample, !device.local, let ip = device.address else { return nil }
+        let host = device.dns ?? ip
+        return [
+            "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
+            "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no",
+            "-oPermitLocalCommand=no", "-oControlPath=none", "-oConnectTimeout=6",
+            "-oServerAliveInterval=8", "-oServerAliveCountMax=2", "-oLogLevel=ERROR",
+            "-oHostName=\(ip)", "-oHostKeyAlias=\(host)", "--", host,
+        ]
+    }
+
+    static func shell(_ script: String, ssh: [String]) -> Command {
+        let quoted = script.replacingOccurrences(of: "'", with: "'\\''")
+        return Command(path: "/usr/bin/ssh", arguments: ["-nT"] + ssh + ["exec /bin/sh -c '\(quoted)'"])
     }
 
     // Fields: CPU, GPU, used/total memory, free/total disk, rx/tx, battery, AC,

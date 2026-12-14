@@ -78,11 +78,13 @@ public enum Discovery {
         return devices
     }
 
-    /// Runs a read-only discovery command asynchronously without blocking cooperative threads,
+    /// Runs a bounded command asynchronously without blocking cooperative threads,
     /// cancelling the timeout work item immediately upon completion or task cancellation.
     static func runCommand(path: String, arguments: [String],
                            timeout: TimeInterval = defaultTimeout,
-                           maxBytes: Int = maxOutputBytes) async throws -> Data {
+                           maxBytes: Int = maxOutputBytes,
+                           input: Data? = nil, directory: URL? = nil,
+                           environment: [String: String]? = nil) async throws -> Data {
         final class State: @unchecked Sendable {
             let process = Process()
             let outputPipe = Pipe()
@@ -150,6 +152,8 @@ public enum Discovery {
                     let task = state.process
                     task.executableURL = URL(fileURLWithPath: path)
                     task.arguments = arguments
+                    task.currentDirectoryURL = directory
+                    if let environment { task.environment = environment }
                     task.standardInput = FileHandle.nullDevice
                     task.standardError = FileHandle.nullDevice
                     task.standardOutput = state.outputPipe
@@ -169,6 +173,15 @@ public enum Discovery {
                     }
 
                     do {
+                        // Keep prompts out of argv and process listings. Only a
+                        // small, bounded input can be buffered before launch.
+                        if let input {
+                            guard input.count <= 4096 else { throw Problem.failed }
+                            let pipe = Pipe()
+                            try pipe.fileHandleForWriting.write(contentsOf: input)
+                            try pipe.fileHandleForWriting.close()
+                            task.standardInput = pipe
+                        }
                         try task.run()
                     } catch {
                         try? writeHandle.close()
