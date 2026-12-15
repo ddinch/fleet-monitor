@@ -338,3 +338,142 @@ private let simulatorProcesses = #"""
     #expect(try command(cpu: 3, gpu: 0).contains("sleep 0.08"))
     #expect(try command(cpu: 44, gpu: 11, quick: false).contains("full:"))
 }
+
+@Test func highRAMWithLightCPUFocusesOnGroupedMemoryLeadersIncludingWebKit() async throws {
+    let rows = #"""
+        446 1 0:00.$((pass*45)) 200000 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+        822 1 0:00.00 220000 /Applications/Ardia.app/Contents/MacOS/Ardia
+        823 822 0:00.00 180000 /Applications/Ardia.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper
+        35985 1 0:00.00 680000 /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent
+        82732 1 0:00.00 320000 /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU
+        73009 1 0:00.00 250000 /Applications/BambuStudio.app/Contents/MacOS/BambuStudio
+        """#
+    let memory = """
+        MEM 35985 6291456
+        MEM 82732 5242880
+        MEM 73009 7340032
+        MEM 822 3145728
+        MEM 823 3145728
+        """ + "\n"
+    let fixtures = #"""
+    pass=0
+    date() { echo "$pass.00"; }
+    ps() {
+        [ "$1" != "-p" ] || return
+        cat <<END
+    \#(rows)
+    END
+    }
+    iostat() { echo '10 12 78'; }
+    ioreg() { echo '"PerformanceStatistics" = {"Device Utilization %"=8}'; pass=1; }
+    sysctl() { echo 1; }
+    lsof() { return 1; }
+    """#
+    let data = try await Discovery.runCommand(
+        path: "/bin/sh",
+        arguments: ["-c", fixtures + "\n" + processColumns(ActivityProbe.mac), "test", "footprints"],
+        input: Data(memory.utf8)
+    )
+    let studioReading = Reading(
+        point: Point(time: .now, cpu: 22, gpu: 8, ram: 84),
+        memoryUsed: 30.2 * 1_073_741_824, memoryTotal: 36 * 1_073_741_824,
+        diskFree: nil, diskTotal: nil, download: nil, upload: nil, battery: nil, onAC: true,
+        uptime: 1_000, load: 2, cores: 14, chip: "Apple M4 Max"
+    )
+    let sample = try #require(ActivitySample(String(decoding: data, as: UTF8.self)))
+    let summary = sample.summarize(sample.focus(studioReading), reading: studioReading)
+    #expect(summary.resource == .ram)
+    #expect(summary.headline.contains("84%"))
+    #expect(summary.headline.contains("WebKit"))
+    #expect(summary.headline.contains("Bambu Studio"))
+    #expect(summary.headline.contains("Ardia"))
+    #expect(summary.memoryHolders.map(\.name) == ["WebKit", "Bambu Studio", "Ardia"])
+    #expect(summary.memoryHolders.first?.gigabytes == 11.0)
+    #expect(summary.memoryHolders.first?.processCount == 2)
+    let prompt = try summary.snapshot.prompt()
+    #expect(prompt.contains("WebKit") && prompt.contains("BambuStudio") && prompt.contains("Ardia"))
+    #expect(prompt.contains("84"))
+    #expect(!prompt.contains("WindowServer"))
+}
+
+@Test func detectsGenericCodingAgentsHarnessesProjectsAndRemoteSSHJobsWithoutNoise() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "FleetAgents-\(UUID().uuidString)")
+    let repo = root.appending(path: "projects/my-service")
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    try Data().write(to: repo.appending(path: "Package.swift"))
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let rows = #"""
+        446 1 0:00.0$pass 100000 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+        10482 1 0:00.00 180000 /Applications/T3 Code.app/Contents/MacOS/T3 Code
+        64759 10482 0:00.00 220000 /opt/homebrew/bin/antigravity
+        50144 10482 0:00.00 190000 /opt/homebrew/bin/codex
+        50200 50144 0:00.00 4000 /usr/bin/ssh
+        50201 50144 0:00.00 4000 /usr/bin/ssh
+        85581 1 0:00.00 120000 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
+        85682 85581 0:00.00 50000 /Applications/ChatGPT.app/Contents/Resources/codex
+        90001 1 0:00.00 2000 /usr/libexec/sshd-session
+        90002 90001 0:00.00 1500 /bin/sh
+        90003 90002 0:00.00 2000 /usr/sbin/iostat
+        91001 1 0:00.00 2000 /usr/libexec/sshd-session
+        91002 91001 0:00.00 45000 /usr/bin/swift-build
+        """#
+    let fixtures = #"""
+    pass=0
+    date() { echo "$pass.00"; }
+    ps() {
+        [ "$1" != "-p" ] || return
+        cat <<END
+    \#(rows)
+    END
+    }
+    iostat() { echo '2 2 96'; }
+    ioreg() { echo '"PerformanceStatistics" = {"Device Utilization %"=0}'; pass=1; }
+    sysctl() { echo 1; }
+    lsof() {
+        case "$*" in
+            *"-d cwd -Fpn"*) printf 'p64759\nn%s/projects/my-service\np85682\nn%s\np91002\nn%s/projects/my-service\n' "$HOME" "$HOME" "$HOME" ;;
+            *-iTCP*) printf 'n100.64.0.2:22->100.64.0.1:51234\n' ;;
+        esac
+    }
+    """#
+    let data = try await Discovery.runCommand(
+        path: "/bin/sh",
+        arguments: ["-c", fixtures + "\n" + processColumns(ActivityProbe.mac)],
+        environment: ["HOME": root.path]
+    )
+    let output = String(decoding: data, as: UTF8.self)
+    #expect(!output.contains(root.path))
+    #expect(!output.contains("iostat"))
+
+    let quietReading = Reading(
+        point: Point(time: .now, cpu: 4, gpu: 0, ram: 42),
+        memoryUsed: 15 * 1_073_741_824, memoryTotal: 36 * 1_073_741_824,
+        diskFree: nil, diskTotal: nil, download: nil, upload: nil, battery: nil, onAC: true,
+        uptime: 1_000, load: 1, cores: 14, chip: "Apple M4 Max"
+    )
+    let sample = try #require(ActivitySample(output))
+    let remoteOrigins: [Int32: ActivityProbe.Origin] = [91002: .init(tool: "Claude Code", folder: nil)]
+    let summary = sample.summarize(sample.focus(quietReading), reading: quietReading, agentOrigins: remoteOrigins)
+
+    // Dormant ChatGPT codex helper (0 CPU, no project, no children) is filtered out;
+    // Fleet Monitor's own iostat SSH sampler (90003) is ignored.
+    #expect(summary.agents.count == 3)
+    let antigravity = try #require(summary.agents.first { $0.name == "Antigravity" })
+    #expect(antigravity.project == "my-service")
+    #expect(antigravity.host == "T3 Code")
+    let codex = try #require(summary.agents.first { $0.name == "Codex" })
+    #expect(codex.activity == "2 SSH sessions")
+    #expect(codex.host == "T3 Code")
+    #expect(codex.isBusy)
+    let remoteClaude = try #require(summary.agents.first { $0.name == "Claude Code" && $0.viaSSH })
+    #expect(remoteClaude.activity == "building Swift")
+    #expect(remoteClaude.project == "my-service")
+    #expect(remoteClaude.host == "SSH from this Mac")
+
+    // Project title stays local and never enters the model prompt.
+    let prompt = try summary.snapshot.prompt()
+    #expect(prompt.contains("Antigravity") && prompt.contains("Codex") && prompt.contains("Claude Code"))
+    #expect(prompt.contains("swift"))
+    #expect(!prompt.contains("my-service") && !prompt.contains("ChatGPT") && !prompt.contains("iostat"))
+}

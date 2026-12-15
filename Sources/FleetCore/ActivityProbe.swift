@@ -117,17 +117,27 @@ enum ActivityProbe {
         \#(contextProbe)
         # The render hosts are shared. Keep them in Simulator totals without
         # assigning one host to any particular simulated device.
+        function isAgentName(n) {
+            return n ~ /^(claude|codex|antigravity|agy|antigravity-cli|Antigravity|opencode|aider|goose|gemini|cursor-agent|kiro-cli|cline|openhands)$/
+        }
+        function isShellOrNoise(n) {
+            return n ~ /^(sh|zsh|bash|dash|fish|login|caffeinate|sleep|cat|tee|env|head|tail|awk|sed|tr|wc|grep|cut|sort|uniq|xargs|true|false|codex-code-mode-|node_repl|t3-resource-moni|chrome-native-ho|browser_crashpad)$/
+        }
+        function isWorkTool(n) {
+            return n ~ /^(swift|swift-build|swift-frontend|swift-test|swiftc|xcodebuild|xcode-select|cargo|rustc|clang|clang[+][+]|ld|make|cmake|ninja|bazel|go|pytest|jest|vitest|playwright|tsc|esbuild|workerd|wrangler|vite|next|webpack|node|bun|deno|ruby|java|gradle|mvn|ffmpeg|ollama|llama-server|docker|podman|git|gh|rsync|scp|uv|npm|pnpm|yarn|pip|pip3|brew|ssh)$/ || n ~ /^[Pp]ython/
+        }
         function family(p,   q,depth,root,host) {
             root=p
             if (simCount && name[p] ~ /^(SimMetalHost|SimRenderServer)$/) root=sim
             for (q=p; q>1 && depth++<12 && (q in name); q=parent[q]) {
-                if (q==probe) return 0
+                if (q==probe) { inProbe[p]=1; return 0 }
                 if (name[q]=="launchd_sim") { runtime[p]=q; return sim }
                 if (bundle[p]!="" && bundle[p]==bundle[q]) root=q
                 if (p!=q && mainApp[q] && !appParent[p]) appParent[p]=q
                 if (name[p] ~ /^(clang|clang[+][+]|swiftc|swift-frontend|ld|codesign)$/ &&
                     name[q] ~ /^(swift-build|xcodebuild)$/) root=q
             }
+            if (webkitProc[p] && webkitRoot && stable(p)) return webkitRoot
             # launchd can start a bundled service outside the app process tree.
             if (bundle[p]!="" && !mainApp[p] && !appParent[p] && appCountByPath[bundle[p]]==1) {
                 host=appByPath[bundle[p]]
@@ -181,6 +191,9 @@ enum ActivityProbe {
                     bundle[p]=substr($0,1,RSTART)
                     mainApp[p]=(substr($0,RSTART+RLENGTH) ~ /^MacOS\/[^\/]+$/)
                 }
+                if (index($0,"/WebKit.framework/") && index($0,"/XPCServices/com.apple.WebKit.")) {
+                    webkitProc[p]=1
+                }
                 if (isSim) simulated[p]=1
             } else initial[p]=$0
             # Match long UI test runner names internally on both passes.
@@ -214,6 +227,7 @@ enum ActivityProbe {
             util=(hasGPU[1] && hasGPU[2]) ? (peak[1]+peak[2])/2 : "-"
             print "LOAD",busy,util
             for (p in name) {
+                if (webkitProc[p] && stable(p) && (!webkitRoot || p+0<webkitRoot+0)) webkitRoot=p
                 if (mainApp[p] && stable(p)) {
                     appCountByPath[bundle[p]]++
                     appByPath[bundle[p]]=p
@@ -282,7 +296,7 @@ enum ActivityProbe {
             }
             for (p in name) if (p==c || p==g || p==m || keep[p]) {
                 # Secondary contributors need no additional shell probes.
-                display=(simulated[p] ? "Simulator app" : name[p])
+                display=(simulated[p] ? "Simulator app" : (p==webkitRoot ? "WebKit" : name[p]))
                 # With a connected client only that client should receive
                 # launch enrichment. Never merge the server and client scripts.
                 enrich=(p==c || p==g || p==m) && !(p==target && caller)
@@ -323,14 +337,88 @@ enum ActivityProbe {
                 q=parent[actor]
                 for (i=0;i<8 && q>1;i++) {
                     if (name[q] ~ /^sshd(-session)?(:|$)/) { print "REMOTE",p,q; break }
-                    if (name[q] ~ /^(codex|claude|agy|antigravity|antigravity-cli|Antigravity|xcodebuild|swift-build)$/ && !via[p]++) print "VIA",p,name[q]
+                    if ((isAgentName(name[q]) || name[q] ~ /^(xcodebuild|swift-build)$/) && !via[p]++) print "VIA",p,name[q]
                     q=parent[q]
                 }
+            }
+            # Detect active coding agents and meaningful remote SSH jobs generically,
+            # independent of whether they won the short CPU/GPU spike window.
+            for (p in name) {
+                if (inProbe[p] || !stable(p)) continue
+                if (isAgentName(name[p])) {
+                    nested=0
+                    q=parent[p]
+                    for (i=0;i<10 && q>1 && (q in name);i++) {
+                        if (isAgentName(name[q]) && !inProbe[q]) { nested=1; break }
+                        q=parent[q]
+                    }
+                    if (!nested) {
+                        agentRoot[p]=1
+                        agentCPU[p]=cpu[p]
+                    }
+                }
+            }
+            for (p in name) {
+                if (inProbe[p] || !stable(p)) continue
+                if (p in agentRoot) continue
+                ownerAgent=0; sshdAnc=0
+                q=parent[p]
+                for (i=0;i<12 && q>1 && (q in name);i++) {
+                    if (q in agentRoot) { ownerAgent=q; break }
+                    if (!sshdAnc && name[q] ~ /^sshd(-session)?(:|$)/) sshdAnc=q
+                    q=parent[q]
+                }
+                if (ownerAgent) {
+                    agentCPU[ownerAgent]+=cpu[p]
+                    if (name[p]=="ssh") {
+                        agentSSH[ownerAgent]++
+                    } else if (!isShellOrNoise(name[p]) && !mainApp[p] && !isAgentName(name[p])) {
+                        score=(cpu[p]>0 ? 1000+cpu[p]*100 : (isWorkTool(name[p]) ? 100 : 10))
+                        if (score>agentChildScore[ownerAgent]+0 || (score==agentChildScore[ownerAgent]+0 && p+0>agentChild[ownerAgent]+0)) {
+                            agentChild[ownerAgent]=p
+                            agentChildScore[ownerAgent]=score
+                        }
+                    }
+                } else if (sshdAnc && !isShellOrNoise(name[p]) && !isAgentName(name[p]) && isWorkTool(name[p])) {
+                    score=(cpu[p]>0 ? 1000+cpu[p]*100 : 100)
+                    if (score>sshWorkScore[sshdAnc]+0 || (score==sshWorkScore[sshdAnc]+0 && p+0>sshWork[sshdAnc]+0)) {
+                        sshWork[sshdAnc]=p
+                        sshWorkScore[sshdAnc]=score
+                        sshWorkCPU[sshdAnc]+=cpu[p]
+                    }
+                }
+            }
+            emittedAgents=0
+            for (a in agentRoot) {
+                if (++emittedAgents>6) break
+                q=parent[a]
+                hostApp=""; aSshd=0
+                for (i=0;i<8 && q>1 && (q in name);i++) {
+                    if (!aSshd && name[q] ~ /^sshd(-session)?(:|$)/) { aSshd=q; usedSSHD[q]=1 }
+                    if (hostApp=="" && mainApp[q] && name[q]!=name[a]) hostApp=name[q]
+                    q=parent[q]
+                }
+                child=agentChild[a]+0
+                print "AGENT",a,agentCPU[a]*100/dt,agentSSH[a]+0,child,name[a]
+                if (hostApp!="") print "AGENTHOST",a,hostApp
+                if (child>0) print "AGENTCHILD",a,child,name[child]
+                if (aSshd>0) print "AGENTREMOTE",a,aSshd
+            }
+            emittedRemote=0
+            for (sshd in sshWork) {
+                if (usedSSHD[sshd] || ++emittedRemote>3) continue
+                w=sshWork[sshd]
+                print "AGENT",w,sshWorkCPU[sshd]*100/dt,0,w,"ssh-job"
+                print "AGENTCHILD",w,w,name[w]
+                print "AGENTREMOTE",w,sshd
             }
         }')
     [ -n "$leaders" ] || exit 1
     printf '%s\n' "$leaders"
     printf 'PRESSURE %s\n' "$pressure"
+    agent_pids=""
+    agent_count=0
+    remote_agent_count=0
     printf '%s\n' "$leaders" | while read -r kind pid a b c name; do
         case "$kind" in
         REMOTE)
@@ -338,6 +426,30 @@ enum ActivityProbe {
                 awk -v p="$pid" '
                     /^n(127[.]|\[::1\]:)/ { next }
                     /^n.*->/ { print "LINK",p,substr($0,2); if (++count==8) exit }'
+            ;;
+        AGENTREMOTE)
+                if [ "$remote_agent_count" -lt 3 ]; then
+                    remote_agent_count=$((remote_agent_count + 1))
+                    \#(boundedLSOF) -nP -a -p "$a" -iTCP -sTCP:ESTABLISHED -Fn 2>/dev/null |
+                    awk -v p="$pid" '
+                        /^n(127[.]|\[::1\]:)/ { next }
+                        /^n.*->/ { print "AGENTLINK",p,substr($0,2); if (++count==4) exit }'
+                fi
+            ;;
+        AGENTCHILD)
+                case "$b" in
+                [Pp]ython*|node|bun|ruby|deno)
+                    ps -p "$a" -o args= | awk -v p="$pid" '
+                        { for(i=2;i<=NF;i++) {
+                            if ($i ~ /^-[ce]/ || $i=="--eval") exit
+                            if ($i ~ /\.(py|rb|js|ts|mjs|cjs)$/ || $(i-1)=="-m") {
+                                sub(/^.*\//,"",$i)
+                                if ($i ~ /^[a-zA-Z0-9_.-]+$/) print "AGENTSCRIPT",p,substr($i,1,64)
+                                exit
+                            }
+                        }}'
+                    ;;
+                esac
             ;;
         TASK|CLIENT)
             actor=$pid
@@ -382,7 +494,7 @@ enum ActivityProbe {
                 ps -p "$actor" -o args= | awk -v p="$pid" '
                     { for(i=2;i<=NF;i++) if ($i=="--slice") { print "SLICE",p; exit } }'
                 ;;
-            swift-frontend|swiftc|swift-build|xcodebuild|rustc|clang*|ffmpeg|java|codex|claude|agy|antigravity*)
+            swift-frontend|swiftc|swift-build|xcodebuild|rustc|clang*|ffmpeg|java|codex|claude|agy|antigravity*|opencode|aider|goose|gemini|cursor-agent|kiro-cli|cline|openhands)
                 \#(boundedLSOF) -nP -a -p "$actor" -d cwd -Fn 2>/dev/null | while IFS= read -r entry; do
                     case "$entry" in
                         n/*/*/*) describe_directory "${entry#n}" ;;
@@ -393,6 +505,24 @@ enum ActivityProbe {
             ;;
         esac
     done
+    # One batched cwd lookup for detected agent sessions and their active child tools.
+    agent_pids=$(printf '%s\n' "$leaders" | awk '
+        $1=="AGENT" && $2 ~ /^[0-9]+$/ {
+            if (!seen[$2]++) list=(list ? list "," $2 : $2)
+            if ($5 ~ /^[0-9]+$/ && $5+0>1 && !seen[$5]++) list=(list ? list "," $5 : $5)
+        }
+        END { print list }')
+    if [ -n "$agent_pids" ]; then
+        \#(boundedLSOF) -nP -a -p "$agent_pids" -d cwd -Fpn 2>/dev/null | awk '
+            /^p[0-9]+$/ { id=substr($0,2); next }
+            /^n\/[^\/]+\/[^\/]+\// && id { print id, substr($0,2); id="" }
+        ' | while read -r pid dir; do
+            found=$(project "$dir")
+            if [ -n "$found" ]; then
+                printf 'AGENT%s\n' "$found"
+            fi
+        done
+    fi
     """#
     }
 
@@ -431,7 +561,7 @@ enum ActivityProbe {
                                                   timeout: 2, maxBytes: 1024)
         let info = String(decoding: data, as: UTF8.self).split(separator: "\n")
         guard let tool = info.first else { return nil }
-        let label = TaskAgent.allCases.first { $0.matches(String(tool)) }?.name
+        let label = ActivitySample.agentDisplayName(for: String(tool))
         return Origin(tool: label, folder: info.count == 2 ? ActivitySample.clean(String(info[1])) : nil)
     }
 
@@ -471,7 +601,7 @@ enum ActivityProbe {
             if(name[p]!="ssh") exit 1
             for(i=0;i<6 && p>1;i++) {
                 p=parent[p]
-                if(name[p] ~ /^(codex|claude|agy|antigravity|antigravity-cli|Antigravity)$/) { print name[p]; exit }
+                if(name[p] ~ /^(codex|claude|agy|antigravity|antigravity-cli|Antigravity|opencode|aider|goose|gemini|cursor-agent|kiro-cli|cline|openhands)$/) { print name[p]; exit }
             }
             print "ssh"
         }' || exit 1

@@ -36,9 +36,11 @@ public struct RecentExplanation: Sendable {
         guard (0..<30).contains(now.timeIntervalSince(time)), sameSource(target, selection),
               summary.attribution == current.attribution,
               summary.resource == current.resource, summary.process == current.process,
+              summary.agents == current.agents,
               summary.leaderPIDs == current.leaderPIDs else { return false }
         let old = summary.snapshot, new = current.snapshot
         guard old.pressure == new.pressure, old.cpuCoverage == new.cpuCoverage,
+              old.activeAgents == new.activeAgents,
               abs(old.memoryUsedPercent - new.memoryUsedPercent) <= 3,
               abs(old.cpuPercent - new.cpuPercent) <= 5, close(old.gpuPercent, new.gpuPercent),
               old.leaders.count == new.leaders.count else { return false }

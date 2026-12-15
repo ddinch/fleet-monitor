@@ -1,14 +1,52 @@
 import Foundation
 
 public struct ActivitySummary: Equatable, Sendable {
+    public struct AgentSession: Equatable, Sendable {
+        public let name: String
+        public let host: String?
+        public let activity: String?
+        public let project: String?
+        public let viaSSH: Bool
+        public let isBusy: Bool
+
+        public init(name: String, host: String?, activity: String?, project: String?, viaSSH: Bool, isBusy: Bool) {
+            self.name = name
+            self.host = host
+            self.activity = activity
+            self.project = project
+            self.viaSSH = viaSSH
+            self.isBusy = isBusy
+        }
+    }
+
+    public struct MemoryHolder: Equatable, Sendable {
+        public let name: String
+        public let gigabytes: Double
+        public let processCount: Int?
+        public let isFootprint: Bool
+
+        public init(name: String, gigabytes: Double, processCount: Int?, isFootprint: Bool) {
+            self.name = name
+            self.gigabytes = gigabytes
+            self.processCount = processCount
+            self.isFootprint = isFootprint
+        }
+    }
+
     public let headline: String
     public let detail: String
     public let cpu: Double
     public let gpu: Double?
+    public let ramPercent: Int
     public let resource: Metric?
     public let process: String?
     /// Displayed locally with the answer. Never sent to the selected agent.
     public let attribution: String?
+    /// Active coding agents and remote SSH work detected on the inspected Mac.
+    /// Project titles stay local and never enter cloud prompts.
+    public let agents: [AgentSession]
+    /// Leading memory holders when RAM is high (>= 75%), under pressure, or the primary resource.
+    public let memoryHolders: [MemoryHolder]
     let snapshot: AgentSnapshot
     let leaderPIDs: [Int32]
 
@@ -28,8 +66,16 @@ public struct ActivitySummary: Equatable, Sendable {
         } else if !device.local, let job = focus.job, job.remote {
             origin = try? await ActivityProbe.origin(for: job.links, device: device)
         }
+        var agentOrigins = [Int32: ActivityProbe.Origin]()
+        if !device.local {
+            for agent in sample.agents.prefix(3) where agent.remote && !agent.links.isEmpty {
+                if let resolved = try? await ActivityProbe.origin(for: agent.links, device: device) {
+                    agentOrigins[agent.pid] = resolved
+                }
+            }
+        }
         try Task.checkCancellation()
-        return sample.summarize(focus, reading: reading, origin: origin)
+        return sample.summarize(focus, reading: reading, origin: origin, agentOrigins: agentOrigins)
     }
 }
 
@@ -40,6 +86,21 @@ struct ActivitySample {
     enum FileKind: String, Encodable, Sendable {
         case video, audio, image, archive, table, document, model
         case object = "3D"
+    }
+
+    struct DetectedAgent {
+        let pid: Int32
+        let process: String
+        let cpu: Double
+        let sshCount: Int
+        let childPID: Int32?
+        var host: String?
+        var childName: String?
+        var script: String?
+        var project: String?
+        var projectKind: ProjectKind?
+        var remote = false
+        var links = [String]()
     }
 
     struct Job {
@@ -118,12 +179,15 @@ struct ActivitySample {
             case "photoanalysisd", "mediaanalysisd": return "Media analysis"
             case "backupd": return "Time Machine"
             case "swift-frontend", "swiftc", "clang", "clang++", "rustc", "xcodebuild", "swift-build": return "A software build"
-            case "com.apple.webkit": return "WebKit"
+            case "com.apple.webkit", "webkit": return "WebKit"
             case "com.apple.webkit.webcontent": return "A WebKit page"
             case "com.apple.webkit.gpu": return "The WebKit graphics process"
             case "ffmpeg": return "An FFmpeg media job"
             case "node": return "A Node.js job"
             case "codex": return "Codex"
+            case "claude": return "Claude Code"
+            case "agy", "antigravity", "antigravity-cli": return "Antigravity"
+            case "opencode": return "OpenCode"
             case "ollama", "ollama_llama_ser", "ollama_llama_server", "llama-server": return "A local AI model"
             default: return nil
             }
@@ -140,10 +204,22 @@ struct ActivitySample {
             return Self.role(for: name) ?? name.components(separatedBy: " Helper").first ?? name
         }
 
+        /// Concise noun label suitable for compact memory breakdowns (e.g. "Bambu Studio", "WebKit").
+        var compactName: String {
+            if name == "launchd_sim" { return "Simulator" }
+            if let mapped = ActivitySample.agentDisplayName(for: name) { return mapped }
+            switch name.lowercased() {
+            case "bambustudio": return "Bambu Studio"
+            case "com.apple.webkit", "com.apple.webkit.webcontent", "com.apple.webkit.gpu", "webkit": return "WebKit"
+            case "ollama", "ollama_llama_ser", "ollama_llama_server", "llama-server": return "Ollama"
+            default: return owner ?? name.components(separatedBy: " Helper").first ?? name
+            }
+        }
+
         func context(origin: ActivityProbe.Origin?) -> String? {
             let task = script ?? (name.lowercased().hasPrefix("python") ? "Python" : name)
             if let client {
-                let tool = origin?.tool ?? TaskAgent.allCases.first { $0.matches(via ?? "") }?.name
+                let tool = origin?.tool ?? ActivitySample.agentDisplayName(for: via ?? "")
                 let caller = script ?? client
                 if let tool { return "\(tool) launched \(caller), a local client connected to \(name)." }
                 return "\(caller) has a local connection to \(name)."
@@ -153,7 +229,7 @@ struct ActivitySample {
                 if let tool = origin.tool { return "\(tool) launched \(task) from \(source)." }
                 return "\(task) started over SSH from \(source)."
             }
-            let launcher = via.flatMap { name in TaskAgent.allCases.first { $0.matches(name) }?.name }
+            let launcher = via.flatMap(ActivitySample.agentDisplayName(for:))
             if remote {
                 if let directory { return "\(task) is running in \(directory) over SSH." }
                 return "\(task) started over SSH."
@@ -172,12 +248,16 @@ struct ActivitySample {
     let gpu: Double?
     let pressure: Int?
     let jobs: [Job]
+    let agents: [DetectedAgent]
 
     init?(_ output: String, liveCPU: Double? = nil) {
         var cpu: Double?
         var gpu: Double?
         var pressure: Int?
         var jobs = [Int32: Job]()
+        var agents = [Int32: DetectedAgent]()
+        var childToAgent = [Int32: Int32]()
+
         for line in output.split(whereSeparator: \.isNewline) {
             let fields = line.split(separator: " ", maxSplits: 5)
             guard fields.count >= 2 else { continue }
@@ -274,6 +354,41 @@ struct ActivitySample {
             case "MLX": jobs[pid]?.mlx = true
             case "TORCH": jobs[pid]?.torch = true
             case "AUDIO": jobs[pid]?.audio = true
+            case "AGENT":
+                guard fields.count == 6, let cpu = Double(fields[2]), (0...1e6).contains(cpu),
+                      let sshCount = Int(fields[3]), (0...500).contains(sshCount),
+                      let rawChild = Int32(fields[4]), rawChild >= 0,
+                      let process = Self.processName(String(fields[5])) else { continue }
+                let childPID = rawChild > 1 ? rawChild : nil
+                agents[pid] = DetectedAgent(pid: pid, process: process, cpu: cpu, sshCount: sshCount, childPID: childPID)
+                if let childPID, childPID != pid { childToAgent[childPID] = pid }
+            case "AGENTHOST":
+                if let host = Self.processName(value) { agents[pid]?.host = host }
+            case "AGENTCHILD":
+                guard fields.count >= 4, let cid = Int32(fields[2]), cid > 1,
+                      let child = Self.processName(fields.dropFirst(3).joined(separator: " ")) else { continue }
+                agents[pid]?.childName = child
+                if cid != pid { childToAgent[cid] = pid }
+            case "AGENTREMOTE":
+                agents[pid]?.remote = true
+            case "AGENTLINK":
+                if let count = agents[pid]?.links.count, count < 4, value.utf8.count <= 128 {
+                    agents[pid]?.links.append(value)
+                }
+            case "AGENTSCRIPT":
+                agents[pid]?.script = Self.clean(value)
+            case "AGENTPROJECT":
+                guard fields.count >= 4, let kind = ProjectKind(rawValue: String(fields[2])),
+                      let title = Self.clean(fields.dropFirst(3).joined(separator: " ")),
+                      title.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9 ._+-]{0,47}/) != nil else { continue }
+                if let ownerPID = childToAgent[pid] {
+                    // Prefer the active child's project over the agent's home-directory cwd.
+                    agents[ownerPID]?.project = title
+                    agents[ownerPID]?.projectKind = kind
+                } else if agents[pid]?.project == nil {
+                    agents[pid]?.project = title
+                    agents[pid]?.projectKind = kind
+                }
             default: break
             }
         }
@@ -282,6 +397,13 @@ struct ActivitySample {
         self.gpu = gpu
         self.pressure = pressure
         self.jobs = Array(jobs.values)
+        self.agents = agents.values.sorted { lhs, rhs in
+            let lActive = lhs.childName != nil || lhs.sshCount > 0 || lhs.cpu >= 2 || lhs.project != nil
+            let rActive = rhs.childName != nil || rhs.sshCount > 0 || rhs.cpu >= 2 || rhs.project != nil
+            if lActive != rActive { return lActive }
+            if lhs.cpu != rhs.cpu { return lhs.cpu > rhs.cpu }
+            return lhs.pid < rhs.pid
+        }
     }
 
     static func clean(_ value: String) -> String? {
@@ -295,6 +417,42 @@ struct ActivitySample {
               value.allSatisfy({ $0.isLetter || $0.isNumber || " ._()+-".contains($0) }),
               !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
         return String(value.prefix(48))
+    }
+
+    static func agentDisplayName(for process: String) -> String? {
+        switch process.lowercased() {
+        case "claude": return "Claude Code"
+        case "codex": return "Codex"
+        case "agy", "antigravity", "antigravity-cli": return "Antigravity"
+        case "opencode": return "OpenCode"
+        case "aider": return "Aider"
+        case "goose": return "Goose"
+        case "gemini": return "Gemini CLI"
+        case "cursor-agent": return "Cursor Agent"
+        case "kiro-cli": return "Kiro"
+        case "cline": return "Cline"
+        case "openhands": return "OpenHands"
+        default: return nil
+        }
+    }
+
+    static func describeTool(_ tool: String, script: String?) -> String {
+        if let script { return "running \(script)" }
+        switch tool.lowercased() {
+        case "swift-build", "swift-frontend", "swiftc", "swift": return "building Swift"
+        case "swift-test": return "running Swift tests"
+        case "xcodebuild": return "running xcodebuild"
+        case "cargo", "rustc": return "building Rust"
+        case "clang", "clang++", "ld", "make", "cmake", "ninja", "bazel": return "compiling"
+        case "pytest", "jest", "vitest", "playwright": return "running tests (\(tool))"
+        case "esbuild", "vite", "webpack", "tsc", "next": return "running \(tool)"
+        case "workerd", "wrangler": return "running \(tool)"
+        case "ollama", "llama-server": return "running local model"
+        case "ffmpeg": return "processing media"
+        default:
+            if tool.lowercased().hasPrefix("python") { return "running Python" }
+            return "running \(tool)"
+        }
     }
 
     typealias Focus = (metric: Metric?, job: Job?)
@@ -325,7 +483,17 @@ struct ActivitySample {
             // GPU time can overlap across queues. Only attribute significant measured work.
             return (.gpu, graphics.flatMap { $0.gpu >= gpuLoad * 0.25 ? $0 : nil })
         }
-        if cpu >= 35 || (processor?.totalCPU ?? 0) >= 90 || (cpu >= 15 && (processor?.totalCPU ?? 0) >= 35) {
+        if cpu >= 35 || (processor?.totalCPU ?? 0) >= 90 {
+            let minimum = max(35, cpu * Double(reading.cores) * 0.15)
+            return (.cpu, processor.flatMap { $0.totalCPU >= minimum ? $0 : nil })
+        }
+        // High RAM (>= 75%) is the standout condition when CPU and GPU aren't heavily loaded,
+        // even when macOS keeps memory pressure "normal" through compression.
+        if reading.point.ram >= 75 {
+            let memory = ranked(by: \.totalBytes).first
+            return (.ram, memory.flatMap { $0.totalBytes >= reading.memoryTotal * 0.05 ? $0 : nil })
+        }
+        if cpu >= 15, (processor?.totalCPU ?? 0) >= 35 {
             let minimum = max(35, cpu * Double(reading.cores) * 0.15)
             return (.cpu, processor.flatMap { $0.totalCPU >= minimum ? $0 : nil })
         }
@@ -345,9 +513,11 @@ struct ActivitySample {
                other.totalCPU >= job.totalCPU * 0.65 {
                 return [job, other]
             }
-            if focus.metric == .ram, let other = ranked(by: \.totalBytes).dropFirst().first,
-               other.totalBytes >= job.totalBytes * 0.75 {
-                return [job, other]
+            if focus.metric == .ram {
+                let floor: Double = (pressure == 2 || pressure == 4) ? 128 * 1024 * 1024 : 512 * 1024 * 1024
+                let top = Array(ranked(by: \.totalBytes).prefix(3).filter { $0.totalBytes >= floor })
+                if !top.isEmpty { return top }
+                return [job]
             }
             return [job]
         }
@@ -361,7 +531,7 @@ struct ActivitySample {
             let measured = pair.reduce(0) { $0 + $1.totalCPU }
             return measured >= max(35, cpu * Double(reading.cores) * 0.15) ? pair : []
         case .ram:
-            return Array(ranked(by: \.totalBytes).prefix(2).filter { $0.totalBytes >= 128 * 1024 * 1024 })
+            return Array(ranked(by: \.totalBytes).prefix(3).filter { $0.totalBytes >= 128 * 1024 * 1024 })
         case nil:
             let processor = ranked(by: \.totalCPU).first
             let graphics = jobs.max { $0.gpu < $1.gpu }
@@ -374,9 +544,82 @@ struct ActivitySample {
         }
     }
 
-    func summarize(_ focus: Focus, reading: Reading, origin: ActivityProbe.Origin? = nil) -> ActivitySummary {
+    private func buildAgentSessions(agentOrigins: [Int32: ActivityProbe.Origin]) -> [ActivitySummary.AgentSession] {
+        var sessions = [ActivitySummary.AgentSession]()
+        for item in agents {
+            let remoteOrigin = agentOrigins[item.pid]
+            let project = item.project ?? remoteOrigin?.folder
+            let isBusy = item.childName != nil || item.sshCount > 0 || item.cpu >= 2
+            // Skip dormant background daemons (e.g. bundled app helpers idling in $HOME)
+            // that have no project context, no active child command, and no SSH work.
+            guard isBusy || project != nil || item.remote else { continue }
+            let isSSHJob = item.process == "ssh-job"
+            let displayName: String
+            if isSSHJob {
+                displayName = remoteOrigin?.tool ?? "SSH job"
+            } else {
+                displayName = Self.agentDisplayName(for: item.process) ?? item.process
+            }
+            let host: String? = if item.remote {
+                remoteOrigin != nil ? "SSH from this Mac" : "SSH"
+            } else {
+                item.host
+            }
+            var parts = [String]()
+            if let child = item.childName {
+                parts.append(Self.describeTool(child, script: item.script))
+            }
+            if item.sshCount == 1 {
+                parts.append("1 SSH session")
+            } else if item.sshCount > 1 {
+                parts.append("\(item.sshCount) SSH sessions")
+            }
+            if parts.isEmpty, item.cpu >= 3 {
+                parts.append("active")
+            }
+            let activity = parts.isEmpty ? nil : parts.joined(separator: " · ")
+            let session = ActivitySummary.AgentSession(
+                name: displayName,
+                host: host,
+                activity: activity,
+                project: project,
+                viaSSH: item.remote,
+                isBusy: isBusy
+            )
+            if !sessions.contains(session) {
+                sessions.append(session)
+            }
+        }
+        return sessions
+    }
+
+    private func buildMemoryHolders(focus: Focus, reading: Reading) -> [ActivitySummary.MemoryHolder] {
+        guard focus.metric == .ram || reading.point.ram >= 75 || pressure == 2 || pressure == 4 else { return [] }
+        let floor: Double = (pressure == 2 || pressure == 4 || focus.job == nil) ? 128 * 1024 * 1024 : 512 * 1024 * 1024
+        var seen = Set<String>()
+        var holders = [ActivitySummary.MemoryHolder]()
+        for job in ranked(by: \.totalBytes) where job.totalBytes >= floor {
+            let name = job.compactName
+            guard seen.insert(name).inserted else { continue }
+            holders.append(ActivitySummary.MemoryHolder(
+                name: name,
+                gigabytes: (job.totalBytes / 1_073_741_824 * 10).rounded() / 10,
+                processCount: job.measuredProcesses,
+                isFootprint: job.footprint != nil
+            ))
+            if holders.count == 3 { break }
+        }
+        return holders
+    }
+
+    func summarize(_ focus: Focus, reading: Reading, origin: ActivityProbe.Origin? = nil,
+                   agentOrigins: [Int32: ActivityProbe.Origin] = [:]) -> ActivitySummary {
         let job = focus.job
         let tracked = contributors(focus, reading: reading).map { $0.scoped(to: focus.metric) }
+        let agentSessions = buildAgentSessions(agentOrigins: agentOrigins)
+        let memoryHolders = buildMemoryHolders(focus: focus, reading: reading)
+        let ramPct = Int(reading.point.ram.rounded())
+
         let headline: String
         var sentences = [String]()
         let label = job == nil ? nil : origin?.label
@@ -409,16 +652,36 @@ struct ActivitySample {
             headline = tracked.isEmpty ? "The CPU is busy, with no clear leader." :
                 "CPU work is spread across processes, including \(tracked.map(\.label).joined(separator: " and "))."
         case (.ram, let job?):
-            if let count = job.measuredProcesses, count > 1 {
+            let uniqueTracked = Self.uniqueNames(tracked.map(\.compactName))
+            if uniqueTracked.count >= 2, ramPct >= 75, job.totalBytes < reading.memoryTotal * 0.45 {
+                headline = "RAM is at \(ramPct)%, led by \(Self.formattedList(uniqueTracked))."
+                var seen = Set<String>()
+                let breakdown = tracked.compactMap { item -> String? in
+                    guard seen.insert(item.compactName).inserted else { return nil }
+                    return "\(item.compactName) (\(item.memory))"
+                }
+                sentences.append("\(Self.formattedList(breakdown)).")
+            } else if let count = job.measuredProcesses, count > 1 {
                 headline = "\(count) \(job.label) processes account for \(job.memory) of memory."
             } else {
                 headline = "\(job.label) holds \(job.memory) of RAM."
             }
         case (.ram, nil):
-            headline = tracked.isEmpty ? "Memory is tight, with no single large process." :
-                "Memory use is spread across apps, including \(tracked.map(\.label).joined(separator: " and "))."
+            let uniqueTracked = Self.uniqueNames(tracked.map(\.compactName))
+            headline = uniqueTracked.isEmpty ? "Memory is tight, with no single large process." :
+                "Memory use is spread across apps, including \(Self.formattedList(uniqueTracked))."
         default:
-            headline = "No single task stands out right now."
+            if let primary = agentSessions.first(where: \.isBusy) ?? agentSessions.first {
+                let activeNames = Self.uniqueNames(agentSessions.map(\.name))
+                if activeNames.count == 1, let work = primary.activity {
+                    let projectSuffix = primary.project.map { " in \($0)" } ?? ""
+                    headline = "\(primary.name) is \(work)\(projectSuffix)."
+                } else {
+                    headline = "\(Self.formattedList(activeNames)) \(activeNames.count == 1 ? "is" : "are") active on this Mac."
+                }
+            } else {
+                headline = "No single task stands out right now."
+            }
         }
         if let job, focus.metric != .ram, job.totalBytes >= 1_073_741_824 {
             sentences.append("It’s using \(job.memory) of RAM.")
@@ -432,7 +695,7 @@ struct ActivitySample {
             sentences.insert("\(label.agent.name) started this task\(source).", at: 0)
             sentences.insert(headline, at: 0)
         }
-        let launcher = origin?.tool ?? TaskAgent.allCases.first { $0.matches(job?.via ?? "") }?.name
+        let launcher = origin?.tool ?? job?.via.flatMap(Self.agentDisplayName(for:))
         let simulator = tracked.first(where: { $0.simulatorApp != nil }).flatMap { item -> String? in
             guard let app = item.simulatorApp, let count = item.simulatorCount else { return nil }
             if item.uiTestRunner { return "\(app) · UI tests in Simulator" }
@@ -444,11 +707,27 @@ struct ActivitySample {
         // An unrelated background leader can change while the explained
         // workload is still the same. Track the process and its actual client.
         return ActivitySummary(headline: label?.title ?? headline, detail: sentences.joined(separator: " "), cpu: cpu, gpu: gpu,
-                               resource: focus.metric, process: job.map { "\($0.name) · PID \($0.pid)" },
+                               ramPercent: ramPct, resource: focus.metric, process: job.map { "\($0.name) · PID \($0.pid)" },
                                attribution: attribution,
-                               snapshot: AgentSnapshot(self, focus, contributors: tracked, reading: reading, origin: origin),
+                               agents: agentSessions,
+                               memoryHolders: memoryHolders,
+                               snapshot: AgentSnapshot(self, focus, contributors: tracked, reading: reading, origin: origin, agentOrigins: agentOrigins),
                                leaderPIDs: tracked.flatMap { [$0.pid, $0.clientPID, focus.metric == .cpu ? $0.workerPID : nil].compactMap { $0 } }.sorted())
     }
 
     private func percent(_ value: Double) -> String { String(format: "%.0f%%", value) }
+
+    private static func uniqueNames(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        return names.filter { seen.insert($0).inserted }
+    }
+
+    private static func formattedList(_ items: [String]) -> String {
+        switch items.count {
+        case 0: ""
+        case 1: items[0]
+        case 2: "\(items[0]) and \(items[1])"
+        default: items.dropLast().joined(separator: ", ") + ", and " + items.last!
+        }
+    }
 }
