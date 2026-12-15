@@ -6,6 +6,7 @@ import SwiftUI
 @Observable @MainActor
 final class MenuShellState {
     let explanations = ExplanationPreferences()
+    let updates = UpdateChecker()
     var isOpen = false
     var showActivity = false
     var maxHeight: CGFloat = 620
@@ -88,7 +89,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private func showSettings() {
         menu.cancelTracking()
         if settingsWindow == nil {
-            let settings = SettingsView(preferences: shellState.explanations)
+            let settings = SettingsView(preferences: shellState.explanations, updates: shellState.updates)
             let window = NSWindow(contentViewController: NSHostingController(rootView: settings))
             window.identifier = SettingsView.windowID
             window.title = "Fleet Monitor Settings"

@@ -67,6 +67,14 @@ struct FleetMenu: View {
                 devices
             }
             separator
+            Button {
+                settings()
+                state.updates.check()
+            } label: {
+                Text("Check for Updates…").frame(maxWidth: .infinity, alignment: .leading).frame(height: 25)
+            }
+            .buttonStyle(MenuStyle())
+            .padding(.horizontal, 5).padding(.top, 4)
             Button(action: quit) {
                 HStack {
                     Text("Quit")
@@ -76,7 +84,7 @@ struct FleetMenu: View {
                 .frame(height: 25)
             }
             .buttonStyle(MenuStyle())
-            .padding(.horizontal, 5).padding(.top, 4).padding(.bottom, 1)
+            .padding(.horizontal, 5).padding(.bottom, 1)
         }
         .font(.system(size: 13))
         .frame(width: Self.width)

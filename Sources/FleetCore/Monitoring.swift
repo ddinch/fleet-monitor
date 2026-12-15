@@ -67,8 +67,17 @@ public enum Discovery {
         guard let path = paths.first(where: FileManager.default.isExecutableFile) else {
             throw Problem.missing
         }
+        return try await devices(executable: path, environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func devices(executable path: String, environment: [String: String]) async throws -> [Device] {
+        // Tailscale.app also provides the CLI. Finder and login items may have
+        // no terminal environment, including when a wrapper launches the app.
+        var environment = environment
+        environment["TAILSCALE_BE_CLI"] = "1"
         let data = try await runCommand(path: path, arguments: ["status", "--json"],
-                                        timeout: defaultTimeout, maxBytes: maxOutputBytes)
+                                        timeout: defaultTimeout, maxBytes: maxOutputBytes,
+                                        environment: environment)
         guard let status = try? JSONDecoder().decode(Tailnet.self, from: data) else {
             throw Problem.failed
         }

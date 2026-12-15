@@ -2,9 +2,34 @@ import AppKit
 import FleetCore
 import SwiftUI
 
+@MainActor @Observable
+final class UpdateChecker {
+    enum State: Equatable {
+        case idle, checking, finished(AppUpdate), failed
+    }
+
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"
+    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    private(set) var state = State.idle
+
+    func check() {
+        guard state != .checking else { return }
+        guard let build, let number = Int(build) else { state = .failed; return }
+        state = .checking
+        Task {
+            do {
+                state = .finished(try await AppUpdate.check(version: version, build: number))
+            } catch {
+                state = .failed
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     static let windowID = NSUserInterfaceItemIdentifier("FleetSettings")
     let preferences: ExplanationPreferences
+    let updates: UpdateChecker
     @State private var login = LoginItem()
     @State private var agent = TaskAgent.codex
     @State private var statuses = [TaskAgent: AgentIntegration.Status]()
@@ -25,6 +50,7 @@ struct SettingsView: View {
                     Button("Open Login Items in System Settings…", action: login.openSettings)
                         .help(login.error ?? "Allow Fleet Monitor in Login Items")
                 }
+                updateControls
             }
             Section {
                 VStack(alignment: .leading, spacing: 12) {
@@ -70,13 +96,44 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 492, height: 620)
+        .frame(width: 492, height: 670)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             if (note.object as? NSWindow)?.identifier == Self.windowID { refresh() }
         }
         .onAppear {
             if let active { agent = active }
             refresh()
+        }
+    }
+
+    private var updateControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Fleet Monitor \(updates.version)")
+                Spacer()
+                if updates.state == .checking { ProgressView().controlSize(.small) }
+                Button("Check for Updates…", action: updates.check)
+                    .disabled(updates.state == .checking)
+            }
+            Group {
+                switch updates.state {
+                case .idle, .checking:
+                    EmptyView()
+                case .finished(.current):
+                    Label("You’re up to date.", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                case .finished(.available(let version)):
+                    Link("Download Fleet Monitor \(version)", destination: AppUpdate.installer)
+                    Text("Quit Fleet Monitor, open the disk image and replace the app in Applications.")
+                        .foregroundStyle(.secondary)
+                case .finished(.requiresMacOS(let minimum)):
+                    Text("The latest release requires macOS \(minimum) or later.")
+                case .failed:
+                    Text("Couldn’t check for updates. Check your connection and try again.")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 

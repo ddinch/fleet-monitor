@@ -38,6 +38,32 @@ private func devices(_ json: String = roster) throws -> [Device] {
     #expect(paused.devices == nil)
 }
 
+@Test func discoveryForcesCLIModeWithoutChangingTerminalSettings() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cli = directory.appending(path: "tailscale")
+    let script = """
+    #!/bin/sh
+    [ "$TAILSCALE_BE_CLI" = 1 ] && [ "$*" = 'status --json' ] || exit 1
+    # The macOS shell can set its own TERM. Check only the exported value.
+    [ "$(/usr/bin/printenv TERM || echo missing)" = "$EXPECTED_TERM" ] || exit 2
+    /bin/cat <<'JSON'
+    \(roster)
+    JSON
+    """
+    try Data(script.utf8).write(to: cli)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+    for term in [nil, "", "xterm-256color"] {
+        var environment = ["EXPECTED_TERM": term ?? "missing"]
+        environment["TERM"] = term
+        if term != nil { environment["TAILSCALE_BE_CLI"] = "0" }
+        let result = try await Discovery.devices(executable: cli.path, environment: environment)
+        #expect(result.contains { !$0.local && $0.canSample })
+    }
+}
+
 @Test func missingPlatformMetadataDoesNotHideTheFleet() throws {
     let json = roster.replacingOccurrences(of: #""HostName":"Server","OS":"linux","#, with: "")
     let all = try devices(json)

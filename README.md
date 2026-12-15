@@ -10,6 +10,12 @@ Open the disk image, drag **Fleet Monitor** into **Applications**, then open the
 
 To monitor other computers, connect to Tailscale and check the [connection requirements](#connections). Fleet Monitor automatically tries to read metrics from online Mac, Linux, and Windows computers over SSH.
 
+## Update Fleet Monitor
+
+Version 1.1.1 fixes Tailscale discovery when Fleet Monitor opens from Finder or at login. If you have 1.0 or 1.1, [download the new disk image](https://fleetmonitor.io/downloads/Fleet-Monitor.dmg) once. Quit Fleet Monitor, open the disk image, drag Fleet Monitor into Applications, choose **Replace** and reopen the app.
+
+Starting with 1.1.1, choose **Check for Updates…** from the menu or Settings. Fleet Monitor checks the [release metadata](https://fleetmonitor.io/app.json) only when asked. If a compatible update is available, follow the download link and replace the app as described above.
+
 ## Using Fleet Monitor
 
 The menu bar shows the highest current CPU or GPU utilization across reporting devices, alongside a 90-second trend. Hover for the device and resource name. Open the menu for a table of live values and five-minute sparklines.
