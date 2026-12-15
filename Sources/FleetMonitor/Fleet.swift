@@ -13,6 +13,7 @@ final class Machine: Identifiable {
     @ObservationIgnored var sampling: Task<Void, Never>?
     @ObservationIgnored var started: Date?
     @ObservationIgnored var backoff = ReconnectBackoff()
+    @ObservationIgnored var recentExplanation: RecentExplanation?
 
     init(_ device: Device) {
         self.id = device.id
@@ -33,6 +34,7 @@ final class Machine: Identifiable {
         sampling = nil
         started = nil
         reading = nil
+        recentExplanation = nil
         if clearError { error = nil }
     }
 

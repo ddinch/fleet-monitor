@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bar = MenuBar(fleet: fleet)
         Task.detached(priority: .background) { TaskLabels().prune() }
         fleet.start()
+        bar?.handleCompletedUpdateIfNeeded()
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)

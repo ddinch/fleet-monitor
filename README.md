@@ -12,9 +12,9 @@ To monitor other computers, connect to Tailscale and check the [connection requi
 
 ## Update Fleet Monitor
 
-Version 1.1.1 fixes Tailscale discovery when Fleet Monitor opens from Finder or at login. If you have 1.0 or 1.1, [download the new disk image](https://fleetmonitor.io/downloads/Fleet-Monitor.dmg) once. Quit Fleet Monitor, open the disk image, drag Fleet Monitor into Applications, choose **Replace** and reopen the app.
+Starting with 1.2, choose **Check for Updates…** from the menu or Settings. Fleet Monitor checks the [release metadata](https://fleetmonitor.io/app.json) only when asked. When a compatible update is available, choose **Install & Relaunch** to download the notarized disk image, verify its SHA-256 checksum, Gatekeeper notarization, Developer ID signature, and version, replace the app in place, and reopen automatically.
 
-Starting with 1.1.1, choose **Check for Updates…** from the menu or Settings. Fleet Monitor checks the [release metadata](https://fleetmonitor.io/app.json) only when asked. If a compatible update is available, follow the download link and replace the app as described above.
+If you have 1.0, 1.1, or 1.1.1, [download the new disk image](https://fleetmonitor.io/downloads/Fleet-Monitor.dmg) once to upgrade to 1.2. Quit Fleet Monitor, open the disk image, drag Fleet Monitor into Applications, choose **Replace**, and reopen the app. Future updates can then install in place.
 
 ## Using Fleet Monitor
 
@@ -70,9 +70,11 @@ With the app closed, run `swift run FleetMonitor --probe` for a one-shot check o
 
 ## What’s happening?
 
-Select a Mac with live readings and expand **What’s happening?** for a short explanation of its current load. Hover over the answer for the process name and PID when available. Local readings use a roughly one-second check. On-demand explanations can use the current five-second CPU reading and a fresh quarter-second process and GPU check. Older Macs and stale CPU readings use the longer check.
+Select a Mac with live readings and expand **What’s happening?** for a short explanation of its current load. Hover over the answer for the process name and PID when available. Local summaries use a roughly one-second check. On-demand explanations can use the current five-second CPU reading and a shorter process and GPU check. Older Macs and stale CPU readings use the longer check.
 
 The selected Mac compares CPU and GPU time across two samples and returns the leaders, memory pressure and workload clues over the existing trusted SSH setup. Each remote check uses a separate short read-only SSH session. Fleet Monitor keeps process details out of its history database.
+
+Fleet Monitor groups related CPU work, such as an app with its helpers or Simulator with its rendering services. A simulated app name can appear when the running app is unambiguous. A matching UI test runner must be open on the same simulated device. The label gives context for the sample. The simulated app can be doing very little while its supporting services are busy. For memory, Fleet Monitor can combine available macOS physical footprints on the viewing Mac. Remote readings use individual resident sizes. A large allocation alone does not establish memory pressure.
 
 By default, the card uses measured activity and updates about every ten seconds while open. No model, agent account or API key is needed.
 
@@ -82,9 +84,13 @@ In **Settings → On-demand explanations**, select **Claude Code**, **Codex** or
 
 Install and sign in to the CLI on the viewing Mac first. The app searches `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.npm-global/bin`. Available models depend on the CLI and account. Choose **Turn Off** to return to local-only readings. Installing a skill alone never opts you into sharing samples.
 
-Opening the card or switching Macs while it’s open takes a fresh sample, including work started outside the agent. If the same Mac, model, effort, processes and similar load match the last explanation within 30 seconds, the card marks it **Recent** and keeps the original timestamp and meters. **Refresh** always requests a new explanation. The card names the selected model throughout loading and alongside its answer. A failure shows an error and **Retry**. No other model or local explanation is substituted. Closing the menu collapses the card. Closing the card cancels the local wait. A request already sent can still use quota.
+Reopening the card on the same reading within five seconds can show the previous answer immediately. Otherwise Fleet Monitor takes a fresh sample, including work started outside the agent. A matching Mac, model, effort, workload and similar load can reuse the last explanation for up to 30 seconds. The card marks reused answers **Recent** and keeps the original timestamp. **Refresh** always requests a new explanation. The card names the selected model throughout loading and alongside its answer. A failure shows an error and **Retry**. No other model or local explanation is substituted. Closing the menu collapses the card. Closing the card cancels the local wait. A request already sent can still use quota.
 
-When you enable an agent, Fleet Monitor sends resource usage, memory pressure, up to three process names, descriptive script words, selected library hints and available launch context through the selected CLI. The prompt excludes paths, full commands, machine names, network addresses, chats and private task labels. The CLI uses its own account, settings and provider retention policies. Requests can use thousands of tokens even with lightweight models. An agent can infer likely activity from these clues and can be wrong.
+When you enable an agent, each fresh explanation uses one short request through the selected CLI. It describes the relevant resource and up to three measured tasks. Clues can include process, helper and parent app names, filtered script words, library hints, project type, SSH launch context and the presence of a UI test runner. Memory explanations can include pressure and measured footprints. For a busy worker the inspected Mac can identify broad categories of open files, such as audio or video, and whether a model file is mapped in memory. It checks metadata without opening the files.
+
+If a busy local service has one identifiable client, the card can show **Connected client** alongside the explanation. A connection cannot prove who requested a particular job. Fleet Monitor keeps that connection, the client’s project and its launch details out of the model request. The same app can still appear as a separately measured resource user.
+
+The prompt excludes file paths, document names, full commands, machine names, network addresses, chats, project titles, simulated app labels and private task labels. The CLI uses its own account, settings and provider retention policies. Requests can use thousands of tokens even with lightweight models. An agent can infer likely activity from these clues and can be wrong.
 
 ### Optional task labels
 

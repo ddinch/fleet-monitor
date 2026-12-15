@@ -49,7 +49,7 @@ private func explain(_ text: String, origin: ActivityProbe.Origin? = nil) throws
         esac
     }
     """#
-    let bytes = try await Discovery.runCommand(path: "/bin/sh", arguments: ["-c", tools + "\n" + ActivityProbe.mac])
+    let bytes = try await Discovery.runCommand(path: "/bin/sh", arguments: ["-c", tools + "\n" + processColumns(ActivityProbe.mac)])
     let output = String(decoding: bytes, as: UTF8.self)
     #expect(!output.contains("private-argument"))
     #expect(!output.contains("/private/"))
@@ -108,12 +108,12 @@ private func explain(_ text: String, origin: ActivityProbe.Origin? = nil) throws
     pass=0
     date() { echo "12.$pass"; }
     ps() { echo "  12 1 0:00.$pass 1024 WindowServer"; }
-    sleep() { [ "$1" = 0.25 ] && pass=25; }
+    sleep() { [ "$1" = 0.08 ] && pass=08; }
     iostat() { echo '0 0 80'; }
     ioreg() { echo '"PerformanceStatistics" = {"Device Utilization %"=25}'; }
     sysctl() { echo 1; }
     """#
-    let bytes = try await Discovery.runCommand(path: "/bin/sh", arguments: ["-c", tools + "\n" + ActivityProbe.quickMac])
+    let bytes = try await Discovery.runCommand(path: "/bin/sh", arguments: ["-c", tools + "\n" + processColumns(ActivityProbe.quickMac)])
     let output = String(decoding: bytes, as: UTF8.self)
     #expect(ActivitySample(output) == nil)
     #expect(ActivitySample(output, liveCPU: .infinity) == nil)
@@ -142,7 +142,7 @@ func compilerProbeSkipsArgumentsAndOpenFilesOnOlderMacs(_ script: String) async 
         esac
     }
     """#
-    let data = try await Discovery.runCommand(path: "/bin/sh", arguments: ["-c", tools + "\n" + script])
+    let data = try await Discovery.runCommand(path: "/bin/sh", arguments: ["-c", tools + "\n" + processColumns(script)])
     let output = String(decoding: data, as: UTF8.self)
     #expect(output.contains("LOAD 70 -"))
     #expect(output.contains("TASK 8 400 100 0 clang"))
@@ -175,7 +175,7 @@ func compilerProbeSkipsArgumentsAndOpenFilesOnOlderMacs(_ script: String) async 
     let report = try explain("LOAD 13 97\nTASK 5 22000000 90 0.1 Some App")
     #expect(report.resource == .gpu)
     #expect(report.process == nil)
-    #expect(report.snapshot.leaders.first?.scriptWords == nil)
+    #expect(report.snapshot.leaders.first?.task.launch?.scriptWords == nil)
     #expect(!report.detail.contains("Some App"))
     #expect(!report.detail.contains("normal"))
 }
@@ -189,7 +189,7 @@ func compilerProbeSkipsArgumentsAndOpenFilesOnOlderMacs(_ script: String) async 
         SCRIPT 14 perform.py
         PRESSURE 1
         """)
-    #expect(report.snapshot.leaders.first?.scriptWords == nil)
+    #expect(report.snapshot.leaders.first?.task.launch?.scriptWords == nil)
     #expect(report.headline == "An AI audio job is using most of the GPU.")
     #expect(report.detail.contains("perform.py"))
     #expect(report.detail.contains("13.5 GB"))
@@ -201,19 +201,20 @@ func compilerProbeSkipsArgumentsAndOpenFilesOnOlderMacs(_ script: String) async 
         TASK 14 14155776 3 99 python
         SCRIPT 14 transcribe_podcast.py
         """)
-    #expect(report.snapshot.leaders.first?.scriptWords == ["transcribe", "podcast"])
+    #expect(report.snapshot.leaders.first?.task.launch?.scriptWords == ["transcribe", "podcast"])
     #expect(report.headline == "A Python job is using most of the GPU.")
     #expect(report.detail.contains("13.5 GB"))
 }
 
 @Test func onlyDescriptiveScriptNamesBecomeAgentClues() throws {
     let input = "LOAD 78 -\nTASK 2 114500 632 0 node\nSCRIPT 2 "
-    for name in ["main.js", "run.js", "--key", "task.123.js", "a/b.js", "main.js --token=hidden"] {
+    for name in ["main.js", "run.js", "--key", "task.123.js", "a/b.js", "main.js --token=hidden",
+                 "merge_acme_private.js", "clientAccount.js"] {
         let report = try explain(input + name)
-        #expect(report.snapshot.leaders.first?.scriptWords == nil)
+        #expect(report.snapshot.leaders.first?.task.launch?.scriptWords == nil)
     }
     let report = try explain(input + "generateThumbnails.js")
-    #expect(report.snapshot.leaders.first?.scriptWords == ["generate", "thumbnails"])
+    #expect(report.snapshot.leaders.first?.task.launch?.scriptWords == ["generate", "thumbnails"])
 }
 
 @Test func identifiesBusyBuildAndKeepsIdleSamplesQuiet() throws {
@@ -221,6 +222,14 @@ func compilerProbeSkipsArgumentsAndOpenFilesOnOlderMacs(_ script: String) async 
     #expect(build.gpu == nil && build.resource == .cpu)
     #expect(build.headline.contains("build") && build.headline.contains("6.3 CPU cores"))
     #expect(build.detail.contains("game"))
+    let spotlight = try explain("LOAD 25 0\nTASK 19 42000 72 0 spotlightknowled\nPRESSURE 1")
+    #expect(spotlight.resource == .cpu)
+    #expect(spotlight.headline.contains("Spotlight indexing"))
+    #expect(spotlight.snapshot.leaders.first?.task.process == "spotlightknowled")
+    let localAI = try explain("LOAD 10 95\nTASK 23 1400000 5 92 ollama_llama_ser\nPRESSURE 1")
+    #expect(localAI.resource == .gpu)
+    #expect(localAI.headline.contains("A local AI model"))
+    #expect(localAI.snapshot.leaders.first?.task.process == "ollama_llama_ser")
     let idle = try explain("LOAD 4 0\nTASK 17 420000 15 0 Other App\nPRESSURE 1")
     #expect(idle.gpu == 0 && idle.resource == nil && idle.process == nil)
     #expect(!idle.headline.contains("Other App"))

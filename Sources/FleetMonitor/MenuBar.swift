@@ -6,13 +6,16 @@ import SwiftUI
 @Observable @MainActor
 final class MenuShellState {
     let explanations = ExplanationPreferences()
-    let updates = UpdateChecker()
+    let updates: UpdateChecker
     var isOpen = false
     var showActivity = false
     var maxHeight: CGFloat = 620
     var range = TimeRange.fiveMinutes
     var focus: Metric?
-    @ObservationIgnored var recent: RecentExplanation?
+
+    init(prepareForRelaunch: @escaping @MainActor () -> Void) {
+        self.updates = UpdateChecker(prepareForRelaunch: prepareForRelaunch)
+    }
 }
 
 private struct MenuHostView: View {
@@ -43,7 +46,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     private let fleet: Fleet
     private var settingsWindow: NSWindow?
-    private let shellState = MenuShellState()
+    private let shellState: MenuShellState
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private let content = NSMenuItem()
@@ -60,6 +63,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     init(fleet: Fleet) {
         self.fleet = fleet
+        self.shellState = MenuShellState(prepareForRelaunch: { [weak fleet] in
+            fleet?.pause(syncFlush: true)
+        })
         super.init()
         menu.delegate = self
         menu.autoenablesItems = false
@@ -84,6 +90,15 @@ final class MenuBar: NSObject, NSMenuDelegate {
             self?.scheduleStatusUpdate(immediate: immediate)
         }
         updateStatus()
+    }
+
+    func handleCompletedUpdateIfNeeded() {
+        guard AppUpdate.consumeCompletedUpdate(
+            currentVersion: shellState.updates.version,
+            currentBuild: shellState.updates.buildNumber
+        ) else { return }
+        shellState.updates.markJustUpdated()
+        showSettings()
     }
 
     private func showSettings() {
@@ -153,7 +168,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         guard pendingStatusUpdate == nil else { return }
         pendingStatusUpdate = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(180), tolerance: .milliseconds(50))
+            try? await Task.sleep(for: .milliseconds(400), tolerance: .milliseconds(100))
             guard !Task.isCancelled, let self else { return }
             self.pendingStatusUpdate = nil
             self.updateStatus()
@@ -211,20 +226,28 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return .active(title: title, toolTip: toolTip, accessibilityValue: summary, bins: bins)
     }
 
-    /// Peak CPU or GPU across all machines in each of the last 18 five-second intervals,
-    /// quantized to integer percentages so identical visual frames hit the image cache.
+    /// Peak CPU or GPU across all machines in each of the last 18 five-second epochs,
+    /// quantized to integer percentages so identical visual frames hit the image cache
+    /// without shifting bin boundaries as staggered machines report.
     private func computeActivityBins() -> [Int?] {
         let step = Double(Sampler.interval)
-        let window = step * 18
+        let nowEpoch = Int64(floor(fleet.now.timeIntervalSinceReferenceDate / step))
+        var latestEpoch = Int64.min
+        for machine in fleet.machines {
+            if let time = machine.reading?.point.time {
+                let epoch = Int64(floor(time.timeIntervalSinceReferenceDate / step))
+                if epoch > latestEpoch { latestEpoch = epoch }
+            }
+        }
+        let anchorEpoch = latestEpoch == Int64.min ? nowEpoch : min(nowEpoch, max(latestEpoch, nowEpoch - 1))
         var peaks = [Double?](repeating: nil, count: 18)
-        let now = fleet.now
         for machine in fleet.machines {
             machine.withBuffer { buffer in
                 buffer.forEachReversed { sample in
-                    let age = now.timeIntervalSince(sample.time)
-                    if age >= window { return false }
-                    if age < 0 { return true }
-                    let index = min(17, max(0, Int(age / step)))
+                    let delta = anchorEpoch - Int64(floor(sample.time.timeIntervalSinceReferenceDate / step))
+                    if delta >= 18 { return false }
+                    if delta < 0 { return true }
+                    let index = Int(delta)
                     let peak = max(sample.cpu, sample.gpu ?? 0)
                     peaks[index] = max(peaks[index] ?? 0, peak)
                     return true

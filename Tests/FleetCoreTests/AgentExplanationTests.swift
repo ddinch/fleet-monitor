@@ -89,8 +89,11 @@ func aQuietUnlabeledMacStillGetsOneFreshExplanation(_ agent: TaskAgent) async th
     #expect(json["event"] as? String == "user")
     let message = try #require(json["message"] as? [String: String])
     let text = try #require(message["content"])
-    for clue in ["MLX", "audio", "python", "soundtrack", "Codex", "viaSSH", "gpuPercent", "99", "13.5"] {
+    for clue in ["MLX", "audio", "python", "soundtrack", "Codex", "viaSSH", "GPU"] {
         #expect(text.contains(clue))
+    }
+    for counter in ["gpuPercent", "cpuPercent", "cpuCores", "99", "13.5"] {
+        #expect(!text.contains(counter))
     }
     #expect(!text.contains("private") && !text.contains("injected"))
     #expect(summary.snapshot.leaders.count <= 3)

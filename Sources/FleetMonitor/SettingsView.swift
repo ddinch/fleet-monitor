@@ -5,23 +5,149 @@ import SwiftUI
 @MainActor @Observable
 final class UpdateChecker {
     enum State: Equatable {
-        case idle, checking, finished(AppUpdate), failed
+        case idle
+        case checking
+        case justUpdated
+        case finished(AppUpdate)
+        case downloading(AppUpdate.Release, received: Int64, total: Int64)
+        case verifying(AppUpdate.Release)
+        case installing(AppUpdate.Release)
+        case failed
+        case installFailed(AppUpdate.Release, String)
     }
 
     let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"
-    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    let buildNumber = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init)
     private(set) var state = State.idle
+    private(set) var eligibility = AppUpdateInstaller.eligibility()
+    @ObservationIgnored private let prepareForRelaunch: @MainActor () -> Void
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRunID: UInt64 = 0
+
+    init(prepareForRelaunch: @escaping @MainActor () -> Void = {}) {
+        self.prepareForRelaunch = prepareForRelaunch
+    }
+
+    var isBusy: Bool {
+        switch state {
+        case .checking, .downloading, .verifying, .installing: true
+        case .idle, .justUpdated, .finished, .failed, .installFailed: false
+        }
+    }
+
+    var canCancel: Bool {
+        switch state {
+        case .downloading, .verifying: true
+        default: false
+        }
+    }
+
+    func refreshEligibility() {
+        eligibility = AppUpdateInstaller.eligibility()
+    }
+
+    func markJustUpdated() {
+        refreshEligibility()
+        state = .justUpdated
+    }
 
     func check() {
-        guard state != .checking else { return }
-        guard let build, let number = Int(build) else { state = .failed; return }
+        guard !isBusy else { return }
+        refreshEligibility()
+        guard let buildNumber else { state = .failed; return }
         state = .checking
-        Task {
+        activeTask = Task {
             do {
-                state = .finished(try await AppUpdate.check(version: version, build: number))
+                let result = try await AppUpdate.check(version: version, build: buildNumber)
+                guard !Task.isCancelled else { return }
+                state = .finished(result)
+            } catch is CancellationError {
+                state = .idle
             } catch {
                 state = .failed
             }
+            activeTask = nil
+        }
+    }
+
+    func install(_ release: AppUpdate.Release) {
+        guard !isBusy, let buildNumber else { return }
+        refreshEligibility()
+        if case .ineligible(let reason) = eligibility {
+            state = .installFailed(release, reason)
+            return
+        }
+        activeRunID &+= 1
+        let runID = activeRunID
+        state = .downloading(release, received: 0, total: release.bytes)
+        activeTask = Task { [weak self, version, buildNumber, prepareForRelaunch] in
+            guard let self else { return }
+            do {
+                try await AppUpdateInstaller.install(
+                    release,
+                    installedVersion: version,
+                    installedBuild: buildNumber,
+                    onStage: { [weak self] stage in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeRunID == runID else { return }
+                            switch stage {
+                            case let .downloading(received, total):
+                                self.state = .downloading(release, received: received, total: total)
+                            case .verifying:
+                                self.state = .verifying(release)
+                            case .installing:
+                                self.state = .installing(release)
+                            }
+                        }
+                    },
+                    beforeReplace: {
+                        await MainActor.run { prepareForRelaunch() }
+                    },
+                    relaunchAndTerminate: { appURL in
+                        do {
+                            try AppUpdateInstaller.spawnRelauncher(for: appURL)
+                        } catch {
+                            throw AppUpdateInstaller.Failure.installFailed(
+                                "Fleet Monitor \(release.displayVersion) was installed, but couldn’t reopen automatically. Quit and reopen the app to finish."
+                            )
+                        }
+                        await MainActor.run {
+                            NSApp.terminate(nil)
+                        }
+                    }
+                )
+            } catch is CancellationError {
+                if self.activeRunID == runID {
+                    self.state = .finished(.available(release))
+                }
+            } catch let failure as AppUpdateInstaller.Failure {
+                if self.activeRunID == runID {
+                    self.state = .installFailed(release, failure.message)
+                }
+            } catch {
+                if self.activeRunID == runID {
+                    self.state = .installFailed(release, "Couldn’t install the update. Try again or download the disk image manually.")
+                }
+            }
+            if self.activeRunID == runID {
+                self.activeRunID &+= 1
+                self.activeTask = nil
+            }
+        }
+    }
+
+    func cancel() {
+        guard canCancel else { return }
+        if case .downloading(let release, _, _) = state {
+            activeRunID &+= 1
+            activeTask?.cancel()
+            activeTask = nil
+            state = .finished(.available(release))
+        } else if case .verifying(let release) = state {
+            activeRunID &+= 1
+            activeTask?.cancel()
+            activeTask = nil
+            state = .finished(.available(release))
         }
     }
 }
@@ -82,7 +208,7 @@ struct SettingsView: View {
                 Text("On-demand explanations")
             } footer: {
                 Label {
-                    Text("Opening the card, switching Macs in it or refreshing shares usage, process names and script hints with the active agent. Requests can use thousands of tokens and may be retained. Matching answers can be reused for 30 seconds.")
+                    Text("Opening or refreshing can share resource and memory details, app and helper names, file types, project type and filtered script words. Paths, project titles, client connections and task labels stay out of the prompt. Requests can use thousands of tokens and may be retained. Answers can be reused for 30 seconds.")
                         .fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     Image(systemName: "lock")
@@ -107,34 +233,103 @@ struct SettingsView: View {
     }
 
     private var updateControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Fleet Monitor \(updates.version)")
                 Spacer()
-                if updates.state == .checking { ProgressView().controlSize(.small) }
-                Button("Check for Updates…", action: updates.check)
-                    .disabled(updates.state == .checking)
+                if updates.state == .checking {
+                    ProgressView().controlSize(.small)
+                }
+                if updates.canCancel {
+                    Button("Cancel", action: updates.cancel)
+                } else {
+                    Button("Check for Updates…", action: updates.check)
+                        .disabled(updates.isBusy)
+                }
             }
             Group {
                 switch updates.state {
                 case .idle, .checking:
                     EmptyView()
+                case .justUpdated:
+                    Label("Updated to Fleet Monitor \(updates.version).", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
                 case .finished(.current):
-                    Label("You’re up to date.", systemImage: "checkmark.circle").foregroundStyle(.secondary)
-                case .finished(.available(let version)):
-                    Link("Download Fleet Monitor \(version)", destination: AppUpdate.installer)
-                    Text("Quit Fleet Monitor, open the disk image and replace the app in Applications.")
+                    Label("You’re up to date.", systemImage: "checkmark.circle")
                         .foregroundStyle(.secondary)
+                case .finished(.available(let release)):
+                    switch updates.eligibility {
+                    case .eligible:
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Fleet Monitor \(release.displayVersion) is available.")
+                                Text("\(release.formattedSize) · Signed and notarized")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Install & Relaunch") {
+                                updates.install(release)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    case .ineligible(let reason):
+                        VStack(alignment: .leading, spacing: 4) {
+                            Link("Download Fleet Monitor \(release.displayVersion) (\(release.formattedSize))",
+                                 destination: AppUpdate.installer)
+                            Text(reason).foregroundStyle(.secondary)
+                        }
+                    }
+                case let .downloading(release, received, total):
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: total > 0 ? min(1, Double(received) / Double(total)) : 0)
+                        HStack {
+                            Text("Downloading Fleet Monitor \(release.displayVersion)…")
+                            Spacer()
+                            Text("\(Self.formatBytes(received)) of \(Self.formatBytes(total))")
+                                .monospacedDigit()
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                case .verifying(let release):
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.small)
+                        Text("Verifying Fleet Monitor \(release.displayVersion)…")
+                            .foregroundStyle(.secondary)
+                    }
+                case .installing(let release):
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.small)
+                        Text("Installing Fleet Monitor \(release.displayVersion) and relaunching…")
+                            .foregroundStyle(.secondary)
+                    }
                 case .finished(.requiresMacOS(let minimum)):
                     Text("The latest release requires macOS \(minimum) or later.")
                 case .failed:
                     Text("Couldn’t check for updates. Check your connection and try again.")
                         .foregroundStyle(.orange)
+                case let .installFailed(release, message):
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(message).foregroundStyle(.orange)
+                        HStack(spacing: 12) {
+                            if case .eligible = updates.eligibility {
+                                Button("Try Again") { updates.install(release) }
+                                    .controlSize(.small)
+                            }
+                            Link("Download Disk Image", destination: AppUpdate.installer)
+                        }
+                    }
                 }
             }
             .font(.callout)
             .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private static func formatBytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, count), countStyle: .file)
     }
 
     @ViewBuilder private var agentControls: some View {
@@ -226,6 +421,7 @@ struct SettingsView: View {
 
     private func refresh() {
         guard !busy else { return }
+        updates.refreshEligibility()
         login.refreshStatus()
         changeConnection(install: nil)
     }

@@ -54,7 +54,20 @@ struct FleetMenu: View {
     }
 
     private var currentActivity: ActivityResult? {
-        activity?.inspection == inspection ? activity : nil
+        guard let inspection else { return nil }
+        if activity?.inspection == inspection { return activity }
+        return cachedResult(for: inspection)
+    }
+
+    /// Reopening before the meters tick can draw the previous, timestamped
+    /// answer on the first frame, without launching a sampler or a provider.
+    private func cachedResult(for inspection: Inspection) -> ActivityResult? {
+        let machine = fleet.selected
+        guard let choice = inspection.choice, let point = machine.reading?.point,
+              let recent = machine.recentExplanation,
+              recent.isSameReading(point, on: inspection.device, using: choice) else { return nil }
+        return ActivityResult(inspection: inspection, content: .answer(recent.summary, recent.answer),
+                              time: recent.time, reused: true)
     }
 
     var body: some View {
@@ -91,8 +104,9 @@ struct FleetMenu: View {
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resize($0) }
         .task(id: inspection) { [inspection] in
-            activity = nil
-            guard let inspection else { return }
+            guard let inspection else { activity = nil; return }
+            activity = cachedResult(for: inspection)
+            if activity != nil { return }
             while !Task.isCancelled, self.inspection == inspection, let reading = fleet.selected.reading {
                 let summary = try? await ActivitySummary.inspect(inspection.device, reading: reading, quick: inspection.choice != nil)
                 guard !Task.isCancelled, self.inspection == inspection else { return }
@@ -101,19 +115,20 @@ struct FleetMenu: View {
                         activity = ActivityResult(inspection: inspection, content: .failed("Couldn’t take a sample. No request was sent."))
                         return
                     }
-                    if let recent = state.recent, recent.matches(summary, on: inspection.device, using: choice) {
+                    if let recent = fleet.selected.recentExplanation, recent.matches(summary, on: inspection.device, using: choice) {
                         activity = ActivityResult(inspection: inspection, content: .answer(recent.summary, recent.answer),
                                                   time: recent.time, reused: true)
                         return
                     }
-                    state.recent = nil
+                    fleet.selected.recentExplanation = nil
                     let sample = ActivityResult(inspection: inspection, content: .asking)
                     activity = sample
                     do {
                         let answer = try await summary.explain(using: choice)
                         guard !Task.isCancelled, self.inspection == inspection else { return }
-                        state.recent = RecentExplanation(device: inspection.device, source: choice,
-                                                         time: sample.time, summary: summary, answer: answer)
+                        fleet.selected.recentExplanation = RecentExplanation(
+                            device: inspection.device, source: choice, time: sample.time,
+                            summary: summary, answer: answer, point: reading.point)
                         activity?.content = .answer(summary, answer)
                     } catch {
                         guard !Task.isCancelled, self.inspection == inspection else { return }
@@ -499,7 +514,7 @@ struct FleetMenu: View {
 
     private func refreshButton(_ title: String, _ choice: ExplanationChoice) -> some View {
         Button {
-            state.recent = nil
+            fleet.selected.recentExplanation = nil
             refreshID &+= 1
         } label: {
             Label(title, systemImage: "arrow.clockwise")
